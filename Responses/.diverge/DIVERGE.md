@@ -76,11 +76,12 @@ The agent then lists the requests, reads the question, and answers.
 - **A request gets one answer.** Where another answers first, or
   whoever asked stops waiting, it leaves the list, and the agent is
   not told.
-- **The agent chooses whose requests it is told of**: only the senders
-  it allows, or everyone but the ones it excludes. A request it is not
-  told of is listed all the same, and it may answer it.
-- **To stop being told of one sender**, the agent stops listening and
-  starts again with that sender excluded.
+- **The agent chooses whose requests it hears**: only the senders it
+  allows, or everyone but the ones it excludes. A request from anyone
+  else is not listed and sends no message. It waits, and comes when
+  the agent listens for its sender.
+- **To stop hearing one sender**, the agent stops listening and starts
+  again with that sender excluded.
 - **A request that came while it was not listening is not lost.** It
   waits for as long as whoever asked waits, and arrives when the agent
   listens.
@@ -118,7 +119,7 @@ request is kept: one that waits is with whoever asked it.
 | what you see | why, and what to do |
 |---|---|
 | The agent is never told of a request | It is not listening. Have it call `start_listen` |
-| It listens, and is still not told | The request was made of the agent, not of its Responses tool, or its sender is excluded. Name the tool as above, and look at `senders` in `list_requests` |
+| It listens, and is still not told | The request was made of the agent, not of its Responses tool, or the agent does not hear its sender. Name the tool as above, and look at `senders` in `list_requests` |
 | Whoever asks is answered `no_recipient` | They may not ask that tool, or named another. They need to be allowed to make requests of tools, and to name this tool's template and this agent |
 | `start_listen` says the tool is listening already | The senders are changed by stopping and starting again: `stop_listen` first |
 | `create_response` says the request was not answered by this | Another answered first, or whoever asked stopped waiting. Nothing more is to be done |

@@ -31,12 +31,12 @@ pub struct Nothing {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
-    /// Announce only these senders' requests. A sender is written as a
+    /// Hear only these senders' requests. A sender is written as a
     /// request's `from` is. Not given with `exclude_senders`.
     #[serde(default)]
     pub allow_senders: Option<Vec<Creator>>,
-    /// Announce every sender's requests but these senders'. A sender
-    /// is written as a request's `from` is. Not given with
+    /// Hear every sender's requests but these senders'. A sender is
+    /// written as a request's `from` is. Not given with
     /// `allow_senders`.
     #[serde(default)]
     pub exclude_senders: Option<Vec<Creator>>,
@@ -71,9 +71,9 @@ pub fn all() -> Vec<Tool> {
             "start_listen",
             "Begin listening for the requests that people, agents and tools make of this tool, which is how they ask the agent that has it. A request is a question, and gets one answer: the first to answer has answered it. \
              While the tool listens, the agent is sent a message when a request comes, `New request from <sender>.` between `<Responses>` and `</Responses>`, which starts the agent if it is not running; `list_requests` then lists the request, `read_request` reads its question, and `create_response` answers it. \
-             Whose requests are announced is `allow_senders`, only the senders listed, or `exclude_senders`, every sender but the ones listed; both are optional, and they are not given together. With neither, every request is announced. A request that is not announced is listed all the same, and is read and answered as any is: it only sends no message. \
+             Whose requests are heard is `allow_senders`, only the senders listed, or `exclude_senders`, every sender but the ones listed; both are optional, and they are not given together. With neither, everyone's are heard. A request of a sender that is not heard sends no message and is not listed: it waits where it was made, for as long as whoever asked waits, and comes when the tool listens with senders that take it. \
              A sender is written exactly as `list_requests` writes a request's `from`: `{\"type\": \"client\", \"identity\": {\"issuer\": …, \"subject\": …}}` for an account, `{\"type\": \"agent\", \"template\": …, \"index\": …}` for an agent, `{\"type\": \"tool\", \"template\": …, \"owner\": …}` for a tool. \
-             The senders are the listen's own: to change them, as to stop hearing of one sender, call `stop_listen` and then this again with the senders wanted. Calling it while the tool listens is an error. \
+             The senders are the listen's own: to change them, as to stop hearing one sender, call `stop_listen` and then this again with the senders wanted. Calling it while the tool listens is an error. \
              The requests that already wait are sent when the listen opens, and listed. Listening is kept: where the tool stops and starts again, it listens again with the same senders. Answers `listening`, true, and the `senders`.",
         ),
         tool::<Nothing>(
@@ -82,7 +82,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool::<Nothing>(
             "list_requests",
-            "Whether the tool is listening, and the requests that wait for an answer. Answers `listening`, true or false; `senders`, whose requests are announced, while it listens: `any`, or `allow` or `exclude` with the senders; and `requests`, by index: each with its `index`, `from`, who asks, and `came`, when it was first heard. \
+            "Whether the tool is listening, and the requests that wait for an answer. Answers `listening`, true or false; `senders`, whose requests are heard, while it listens: `any`, or `allow` or `exclude` with the senders; and `requests`, by index: each with its `index`, `from`, who asks, and `came`, when it was first heard. \
              A request is listed from when it is heard until it is answered with `create_response`, or is withdrawn, which it is when another answers it first or whoever asked stops waiting: the agent is not told of that. While the tool does not listen, nothing is listed. \
              Where the listen ended by the daemon's doing, `ended` says why: the tool opens it again by itself, and the requests that still wait are listed again then.",
         ),
@@ -112,11 +112,11 @@ fn time(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Whose requests are announced, as `start_listen` was asked: both
-/// lists together are refused.
+/// Whose requests are heard, as `start_listen` was asked: both lists
+/// together are refused.
 fn senders(start: Start) -> Result<Senders, String> {
     match (start.allow_senders, start.exclude_senders) {
-        (Some(_), Some(_)) => Err("`allow_senders` and `exclude_senders` are not given together: one says who is announced, the other who is not".to_string()),
+        (Some(_), Some(_)) => Err("`allow_senders` and `exclude_senders` are not given together: one says who is heard, the other who is not".to_string()),
         (Some(allowed), None) => Ok(Senders::Allow(allowed)),
         (None, Some(excluded)) => Ok(Senders::Exclude(excluded)),
         (None, None) => Ok(Senders::Any),
@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(senders(start(json!({}))), Ok(Senders::Any));
         assert!(matches!(senders(start(json!({ "allow_senders": [alice()] }))), Ok(Senders::Allow(allowed)) if allowed.len() == 1));
         assert!(matches!(senders(start(json!({ "exclude_senders": [alice(), { "type": "agent", "template": "9f2c", "index": 3 }] }))), Ok(Senders::Exclude(excluded)) if excluded.len() == 2));
-        // An empty list of allowed senders announces nobody, and is no mistake.
+        // An empty list of allowed senders hears nobody, and is no mistake.
         assert_eq!(senders(start(json!({ "allow_senders": [] }))), Ok(Senders::Allow(Vec::new())));
         assert!(senders(start(json!({ "allow_senders": [], "exclude_senders": [] }))).expect_err("both").contains("not given together"));
         // A sender is what a request's `from` is, and nothing else; and there is no other member.

@@ -18,10 +18,11 @@
 //! 4. **A request is announced to the agent once**, by a message,
 //!    [`notice`], which says who asks and nothing more. One that the
 //!    daemon sends again is not announced again.
-//! 5. **The senders say whose requests are announced**: everyone's,
-//!    only the ones allowed, or everyone's but the ones excluded. A
-//!    request that is not announced is listed all the same, and may
-//!    be read and answered.
+//! 5. **The senders say whose requests are heard**: everyone's, only
+//!    the ones allowed, or everyone's but the ones excluded. A request
+//!    of any other sender is not taken in: it is not listed, not
+//!    announced, and not answered here. It waits at the daemon, and is
+//!    sent again on a listen whose senders take it.
 //! 6. **An answer is put on the listen that is open.** The daemon
 //!    takes it, or does not: it does not where another answered
 //!    first, or the asker stopped waiting. Either way the request
@@ -54,7 +55,7 @@ pub const AGAIN: Duration = Duration::from_secs(5);
 /// announced them, after they stopped waiting here: rules 3 and 4.
 const KNOWN: usize = 4096;
 
-/// Whose requests are announced: rule 5.
+/// Whose requests are heard: rule 5.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Senders {
@@ -79,8 +80,8 @@ pub fn same(one: &Creator, other: &Creator) -> bool {
 }
 
 impl Senders {
-    /// Whether a request of `from`'s is announced: rule 5.
-    pub fn announces(&self, from: &Creator) -> bool {
+    /// Whether a request of `from`'s is taken in: rule 5.
+    pub fn takes(&self, from: &Creator) -> bool {
         match self {
             Senders::Any => true,
             Senders::Allow(allowed) => allowed.iter().any(|sender| same(sender, from)),
@@ -199,6 +200,15 @@ fn none(index: u64) -> String {
 
 /// Take in a request heard on the listen of `turn`: rules 2 to 5.
 async fn hear(state: &Shared, turn: u64, asked: Asked) {
+    // Rule 5: a sender the listen does not take is as though it had
+    // not asked. Its request is given no index.
+    let taken = {
+        let inner = state.responses.lock();
+        inner.listening.as_ref().filter(|_| inner.turn == turn).is_some_and(|listening| listening.senders.takes(&asked.from))
+    };
+    if !taken {
+        return;
+    }
     // Rule 3: one sent again has the index it had.
     let known = state.responses.lock().known.get(&asked.id).copied();
     let known = match known {
@@ -212,9 +222,10 @@ async fn hear(state: &Shared, turn: u64, asked: Asked) {
     };
     let announce = {
         let mut inner = state.responses.lock();
-        let Some(senders) = inner.listening.as_ref().filter(|_| inner.turn == turn).map(|listening| listening.senders.clone()) else {
+        // The tool stopped listening, or started again, meanwhile.
+        if inner.listening.is_none() || inner.turn != turn {
             return;
-        };
+        }
         if !inner.known.contains_key(&asked.id) {
             inner.order.push_back(asked.id.clone());
             if inner.order.len() > KNOWN
@@ -223,10 +234,10 @@ async fn hear(state: &Shared, turn: u64, asked: Asked) {
                 inner.known.remove(&oldest);
             }
         }
-        // Rules 4 and 5. Marked before the agent is told, so that one
-        // heard twice at once is announced once.
-        let announce = !known.announced && senders.announces(&asked.from);
-        inner.known.insert(asked.id.clone(), Known { announced: known.announced || announce, ..known });
+        // Rule 4. Marked before the agent is told, so that one heard
+        // twice at once is announced once.
+        let announce = !known.announced;
+        inner.known.insert(asked.id.clone(), Known { announced: true, ..known });
         inner.waiting.insert(known.index, Waiting { index: known.index, id: asked.id.clone(), request: asked.request, from: asked.from.clone(), came: known.came });
         announce
     };
@@ -467,11 +478,11 @@ mod tests {
         let tool = |owner: serde_json::Value| serde_json::from_value::<Creator>(json!({ "type": "tool", "template": "77aa", "owner": owner })).expect("a tool");
         let own = json!({ "agent": { "template": "9f2c", "index": 3 } });
         assert!(same(&tool(own.clone()), &tool(own.clone())) && !same(&tool(own), &tool(json!("template"))));
-        // Whose requests are announced.
-        assert!(Senders::Any.announces(&helper()));
-        assert!(Senders::Allow(vec![helper()]).announces(&renamed) && !Senders::Allow(vec![helper()]).announces(&account("ronald.alice")));
-        assert!(!Senders::Allow(Vec::new()).announces(&helper()));
-        assert!(!Senders::Exclude(vec![helper()]).announces(&renamed) && Senders::Exclude(vec![helper()]).announces(&account("ronald.alice")));
+        // Whose requests are taken in.
+        assert!(Senders::Any.takes(&helper()));
+        assert!(Senders::Allow(vec![helper()]).takes(&renamed) && !Senders::Allow(vec![helper()]).takes(&account("ronald.alice")));
+        assert!(!Senders::Allow(Vec::new()).takes(&helper()));
+        assert!(!Senders::Exclude(vec![helper()]).takes(&renamed) && Senders::Exclude(vec![helper()]).takes(&account("ronald.alice")));
         // The senders are kept as they are written.
         assert_eq!(serde_json::to_value(Senders::Any).expect("JSON"), json!("any"));
         assert_eq!(serde_json::to_value(Senders::Exclude(vec![account("ronald.bob")])).expect("JSON")["exclude"][0]["identity"]["subject"], "ronald.bob");
@@ -538,25 +549,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_senders_say_who_is_announced_and_the_rest_are_listed_all_the_same() {
+    async fn the_senders_say_whose_requests_are_heard_and_no_others_are_listed() {
         let (state, fake) = faked();
         start(&state, Senders::Exclude(vec![helper()])).await.expect("listening");
         fake.ask("r1", "From the helper", helper());
         fake.ask("r2", "From alice", account("ronald.alice"));
-        heard(&state, 2).await;
+        heard(&state, 1).await;
         told(&fake, 1).await;
         assert_eq!(fake.messages(), ["<Responses>\nNew request from ronald.alice.\n</Responses>"]);
-        // The one that was not announced is read and answered as any is.
-        assert_eq!(read(&state, 0).expect("listed").from, helper());
+        // The excluded sender's is not listed, has no index, and is not answered here.
+        let listed = list(&state);
+        assert_eq!(listed.requests.iter().map(|waiting| (waiting.index, waiting.from.clone())).collect::<Vec<_>>(), [(0, account("ronald.alice"))]);
+        assert!(read(&state, 1).is_err() && respond(&state, 1, "x".to_string()).await.is_err());
         respond(&state, 0, "noted".to_string()).await.expect("answered");
-        // Only the ones allowed.
+        // It still waits at the daemon, and is heard on a listen that takes its sender: only the ones allowed.
         stop(&state).await.expect("stopped");
         start(&state, Senders::Allow(vec![helper()])).await.expect("listening");
+        heard(&state, 1).await;
+        told(&fake, 2).await;
+        assert_eq!((list(&state).requests[0].index, list(&state).requests[0].from.clone()), (1, helper()));
         fake.ask("r3", "From bob", account("ronald.bob"));
         fake.ask("r4", "From the helper again", helper());
-        heard(&state, 3).await;
-        told(&fake, 2).await;
-        assert_eq!(fake.messages()[1], "<Responses>\nNew request from helper.\n</Responses>");
+        heard(&state, 2).await;
+        told(&fake, 3).await;
+        assert_eq!(&fake.messages()[1..], ["<Responses>\nNew request from helper.\n</Responses>", "<Responses>\nNew request from helper.\n</Responses>"]);
+        // Nobody allowed: nothing is heard at all.
+        stop(&state).await.expect("stopped");
+        start(&state, Senders::Allow(Vec::new())).await.expect("listening");
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(list(&state).requests.is_empty() && fake.messages().len() == 3);
     }
 
     #[tokio::test]
@@ -576,15 +599,21 @@ mod tests {
         fake.ask("r2", "Two?", account("ronald.bob"));
         // To mute a sender: stop, exclude it, and start again.
         start(&state, Senders::Exclude(vec![account("ronald.bob")])).await.expect("listening");
-        heard(&state, 2).await;
-        // The one heard before has the index it had, and is not announced again; the new one is excluded.
-        let listed = list(&state);
-        assert_eq!(listed.requests.iter().map(|waiting| (waiting.index, waiting.from.clone())).collect::<Vec<_>>(), [(0, account("ronald.alice")), (1, account("ronald.bob"))]);
+        heard(&state, 1).await;
+        // The one heard before has the index it had, and is not announced again; the excluded sender's is not there.
+        assert_eq!(list(&state).requests.iter().map(|waiting| (waiting.index, waiting.from.clone())).collect::<Vec<_>>(), [(0, account("ronald.alice"))]);
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
         assert_eq!(fake.messages().len(), 1);
         assert_eq!(*fake.opened.lock().expect("opened"), 2);
+        // To hear it again: stop, and start without it. Its request waited, and comes now.
+        stop(&state).await.expect("stopped");
+        start(&state, Senders::Any).await.expect("listening");
+        heard(&state, 2).await;
+        told(&fake, 2).await;
+        assert_eq!(list(&state).requests.iter().map(|waiting| (waiting.index, waiting.from.clone())).collect::<Vec<_>>(), [(0, account("ronald.alice")), (1, account("ronald.bob"))]);
+        assert_eq!(fake.messages()[1], "<Responses>\nNew request from ronald.bob.\n</Responses>");
     }
 
     #[tokio::test]
