@@ -1,0 +1,665 @@
+//! The requests that wait for this tool's agent, the senders it
+//! listens to, and what is announced.
+//!
+//! The rules:
+//!
+//! 1. **The tool listens only while its agent has it listen.**
+//!    [`start`] opens the daemon's listen, and [`stop`] closes it.
+//!    Starting while it listens is an error: the senders are the
+//!    listen's own, and are changed by stopping and starting again.
+//! 2. **A request that waits is in memory, and at the daemon.** One is
+//!    listed from when it is heard until it is answered here, or is
+//!    withdrawn. Stopping forgets them all, and the daemon keeps each
+//!    for as long as its asker waits: a listen opened again is sent
+//!    every one that still does.
+//! 3. **A request is known by its index**, which the database draws,
+//!    and no index names two requests: see [`store`](crate::store). A
+//!    request the daemon sends again has the index it had.
+//! 4. **A request is announced to the agent once**, by a message,
+//!    [`notice`], which says who asks and nothing more. One that the
+//!    daemon sends again is not announced again.
+//! 5. **The senders say whose requests are announced**: everyone's,
+//!    only the ones allowed, or everyone's but the ones excluded. A
+//!    request that is not announced is listed all the same, and may
+//!    be read and answered.
+//! 6. **An answer is put on the listen that is open.** The daemon
+//!    takes it, or does not: it does not where another answered
+//!    first, or the asker stopped waiting. Either way the request
+//!    waits here no longer.
+//! 7. **Listening is kept.** That the tool listens, and with which
+//!    senders, is kept in the database, and a container that starts
+//!    again listens again: [`resume`].
+//! 8. **A listen that ends by the daemon's doing is opened again**,
+//!    every [`AGAIN`], for as long as the tool is to listen. Why it
+//!    last ended is said in the list.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use diverge_sdk::daemon::creator::Creator;
+use diverge_sdk::daemon::key;
+use rmcp::model::ContentBlock;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
+
+use crate::listen::{Answers, Asked, Heard, Open, Taken};
+use crate::state::Shared;
+
+/// How long after a listen ended it is opened again: rule 8.
+pub const AGAIN: Duration = Duration::from_secs(5);
+
+/// How many requests the tool remembers the index of, and whether it
+/// announced them, after they stopped waiting here: rules 3 and 4.
+const KNOWN: usize = 4096;
+
+/// Whose requests are announced: rule 5.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Senders {
+    /// Everyone's.
+    #[default]
+    Any,
+    /// Only these senders'.
+    Allow(Vec<Creator>),
+    /// Everyone's but these senders'.
+    Exclude(Vec<Creator>),
+}
+
+/// Whether two senders are one: the same account, the same agent,
+/// whatever it is named now, or the same tool.
+pub fn same(one: &Creator, other: &Creator) -> bool {
+    match (one, other) {
+        (Creator::Client(one), Creator::Client(other)) => one.identity == other.identity,
+        (Creator::Agent(one), Creator::Agent(other)) => one.template == other.template && one.index == other.index,
+        (Creator::Tool(one), Creator::Tool(other)) => one.template == other.template && one.owner == other.owner,
+        _ => false,
+    }
+}
+
+impl Senders {
+    /// Whether a request of `from`'s is announced: rule 5.
+    pub fn announces(&self, from: &Creator) -> bool {
+        match self {
+            Senders::Any => true,
+            Senders::Allow(allowed) => allowed.iter().any(|sender| same(sender, from)),
+            Senders::Exclude(excluded) => !excluded.iter().any(|sender| same(sender, from)),
+        }
+    }
+}
+
+/// An agent, as a message names it: by its name, or where it has none
+/// by its number and its template.
+fn agent(name: Option<&str>, template: &str, index: u64) -> String {
+    match name {
+        Some(name) => name.to_string(),
+        None => format!("agent {index} of {template}"),
+    }
+}
+
+/// A sender, as a message names it.
+pub fn named(from: &Creator) -> String {
+    match from {
+        Creator::Client(client) => client.identity.subject.clone(),
+        Creator::Agent(sender) => agent(sender.name.as_deref(), &sender.template, sender.index),
+        Creator::Tool(tool) => match &tool.owner {
+            key::Owner::Agent(owner) => format!("tool {} of {}", tool.template, agent(owner.name.as_deref(), &owner.template, owner.index)),
+            key::Owner::Template => format!("tool {}", tool.template),
+            key::Owner::Daemon(_) => format!("tool {} of another daemon", tool.template),
+        },
+    }
+}
+
+/// What the agent is sent when a request of `from`'s comes: rule 4.
+pub fn notice(from: &Creator) -> String {
+    format!("<Responses>\nNew request from {}.\n</Responses>", named(from))
+}
+
+/// One request that waits: rule 2.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waiting {
+    /// Its index.
+    pub index: u64,
+    /// What names it to the daemon.
+    id: String,
+    /// The question: its content, in order, as it was written.
+    pub request: Vec<ContentBlock>,
+    /// Who asks.
+    pub from: Creator,
+    /// When it was first heard.
+    pub came: DateTime<Utc>,
+}
+
+/// What is remembered of a request, by what names it to the daemon,
+/// after it stopped waiting here: rules 3 and 4.
+#[derive(Debug, Clone, Copy)]
+struct Known {
+    index: u64,
+    came: DateTime<Utc>,
+    announced: bool,
+}
+
+/// A listen that is open, and the task that hears it.
+struct Listening {
+    senders: Senders,
+    /// Where an answer is put. None while the listen is being opened
+    /// again: rule 8.
+    answers: Option<Answers>,
+    hearing: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The listen, while the tool listens: rule 1.
+    listening: Option<Listening>,
+    /// Whether a listen is being started, and is in `listening` not
+    /// yet.
+    starting: bool,
+    /// Counts every start and stop, so that what a listen of before
+    /// hears is told apart, and dropped.
+    turn: u64,
+    /// Why the listen last ended by the daemon's doing: rule 8.
+    ended: Option<String>,
+    /// The requests that wait, by index: rule 2.
+    waiting: BTreeMap<u64, Waiting>,
+    /// What is remembered, by id, and in the order it was first heard.
+    known: HashMap<String, Known>,
+    order: VecDeque<String>,
+}
+
+/// The requests in memory, and the listen.
+#[derive(Default)]
+pub struct Responses {
+    inner: Mutex<Inner>,
+}
+
+impl Responses {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What `list_requests` answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    /// The senders, while the tool listens.
+    pub listening: Option<Senders>,
+    /// Why the listen last ended by the daemon's doing, where it did
+    /// and is not open again.
+    pub ended: Option<String>,
+    /// The requests that wait, by index.
+    pub requests: Vec<Waiting>,
+}
+
+/// That no request has `index`.
+fn none(index: u64) -> String {
+    format!("no request has index {index}: none came with it, it was answered already, or it was withdrawn, as one is when another answers it first or its asker stops waiting. `list_requests` lists the ones that wait")
+}
+
+/// Take in a request heard on the listen of `turn`: rules 2 to 5.
+async fn hear(state: &Shared, turn: u64, asked: Asked) {
+    // Rule 3: one sent again has the index it had.
+    let known = state.responses.lock().known.get(&asked.id).copied();
+    let known = match known {
+        Some(known) => known,
+        None => {
+            // A request that can be given no index is not taken in: it
+            // waits at the daemon, and is sent again on the next listen.
+            let Ok(index) = state.store.next(&state.client).await else { return };
+            Known { index, came: Utc::now(), announced: false }
+        }
+    };
+    let announce = {
+        let mut inner = state.responses.lock();
+        let Some(senders) = inner.listening.as_ref().filter(|_| inner.turn == turn).map(|listening| listening.senders.clone()) else {
+            return;
+        };
+        if !inner.known.contains_key(&asked.id) {
+            inner.order.push_back(asked.id.clone());
+            if inner.order.len() > KNOWN
+                && let Some(oldest) = inner.order.pop_front()
+            {
+                inner.known.remove(&oldest);
+            }
+        }
+        // Rules 4 and 5. Marked before the agent is told, so that one
+        // heard twice at once is announced once.
+        let announce = !known.announced && senders.announces(&asked.from);
+        inner.known.insert(asked.id.clone(), Known { announced: known.announced || announce, ..known });
+        inner.waiting.insert(known.index, Waiting { index: known.index, id: asked.id.clone(), request: asked.request, from: asked.from.clone(), came: known.came });
+        announce
+    };
+    if announce {
+        let told = match state.own.get() {
+            Some(own) => state.listen.tell(&state.client, own, notice(&asked.from)).await,
+            None => Err("the tool is not registered yet".to_string()),
+        };
+        // One that could not be announced is to be, the next time it is heard.
+        if told.is_err()
+            && let Some(known) = state.responses.lock().known.get_mut(&asked.id)
+        {
+            known.announced = false;
+        }
+    }
+}
+
+/// Hear the listen `open`, of `turn`, until the tool stops listening:
+/// rules 2 and 8.
+async fn hearing(state: Shared, turn: u64, mut open: Open) {
+    loop {
+        let why = loop {
+            match open.heard.recv().await {
+                Some(Heard::Request(asked)) => hear(&state, turn, asked).await,
+                Some(Heard::Withdrawn(id)) => {
+                    let mut inner = state.responses.lock();
+                    if inner.turn == turn {
+                        inner.waiting.retain(|_, waiting| waiting.id != id);
+                    }
+                }
+                Some(Heard::Ended(why)) => break why,
+                None => break "the listen was let go".to_string(),
+            }
+        };
+        // Rule 8: what waited was heard on a listen that is gone, and
+        // an answer has nowhere to be put until one is open again.
+        {
+            let mut inner = state.responses.lock();
+            if inner.turn != turn {
+                return;
+            }
+            inner.waiting.clear();
+            inner.ended = Some(why);
+            if let Some(listening) = inner.listening.as_mut() {
+                listening.answers = None;
+            }
+        }
+        open = loop {
+            tokio::time::sleep(AGAIN).await;
+            if state.responses.lock().turn != turn {
+                return;
+            }
+            match state.listen.open(&state.client).await {
+                Ok(open) => break open,
+                Err(why) => state.responses.lock().ended = Some(why),
+            }
+        };
+        let mut inner = state.responses.lock();
+        if inner.turn != turn {
+            return;
+        }
+        inner.ended = None;
+        if let Some(listening) = inner.listening.as_mut() {
+            listening.answers = Some(open.answers.clone());
+        }
+    }
+}
+
+/// That a listen is being started: nothing else starts one meanwhile.
+struct Starting<'a>(&'a Responses);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.lock().starting = false;
+    }
+}
+
+/// Open the listen, with `senders`: rules 1 and 7. `keep` is whether
+/// that the tool listens is kept, which it is not where it is being
+/// resumed from what is kept already.
+async fn begin(state: &Shared, senders: Senders, keep: bool) -> Result<(), String> {
+    let _starting = {
+        let mut inner = state.responses.lock();
+        if inner.listening.is_some() || inner.starting {
+            return Err("the tool is listening already: `stop_listen` first, and then `start_listen` with the senders wanted".to_string());
+        }
+        inner.starting = true;
+        Starting(&state.responses)
+    };
+    // Kept first: a tool that listens and is not kept as listening
+    // would not listen again after it next started.
+    if keep {
+        state.store.keep(&state.client, Some(&senders)).await?;
+    }
+    let open = match state.listen.open(&state.client).await {
+        Ok(open) => open,
+        Err(why) => {
+            if keep {
+                let _ = state.store.keep(&state.client, None).await;
+            }
+            return Err(format!("the tool is not listening: {why}"));
+        }
+    };
+    let mut inner = state.responses.lock();
+    inner.turn += 1;
+    inner.ended = None;
+    inner.waiting.clear();
+    let answers = Some(open.answers.clone());
+    let hearing = tokio::spawn(hearing(state.clone(), inner.turn, open));
+    inner.listening = Some(Listening { senders, answers, hearing });
+    Ok(())
+}
+
+/// `start_listen`: rule 1.
+pub async fn start(state: &Shared, senders: Senders) -> Result<(), String> {
+    begin(state, senders, true).await
+}
+
+/// Listen again, where the tool was listening when its container last
+/// stopped: rule 7. Nothing where it was not, or is listening already.
+pub async fn resume(state: &Shared) -> Result<bool, String> {
+    let Some(senders) = state.store.kept(&state.client).await? else {
+        return Ok(false);
+    };
+    if state.responses.lock().listening.is_some() {
+        return Ok(false);
+    }
+    begin(state, senders, false).await.map(|()| true)
+}
+
+/// `stop_listen`: rules 1 and 2.
+pub async fn stop(state: &Shared) -> Result<(), String> {
+    if state.responses.lock().listening.is_none() {
+        return Err("the tool is not listening: there is nothing to stop".to_string());
+    }
+    // Kept first, as `start` does: a tool that is stopped and is kept
+    // as listening would listen again after it next started.
+    state.store.keep(&state.client, None).await?;
+    let listening = {
+        let mut inner = state.responses.lock();
+        inner.turn += 1;
+        inner.ended = None;
+        inner.waiting.clear();
+        inner.listening.take()
+    };
+    // The listen is closed before this returns, so that one started
+    // straight after is not a second: the daemon keeps one for a tool.
+    if let Some(listening) = listening {
+        listening.hearing.abort();
+        let _ = listening.hearing.await;
+        if let Some(answers) = listening.answers {
+            answers.close().await;
+        }
+    }
+    Ok(())
+}
+
+/// `list_requests`.
+pub fn list(state: &Shared) -> Listed {
+    let inner = state.responses.lock();
+    Listed { listening: inner.listening.as_ref().map(|listening| listening.senders.clone()), ended: inner.ended.clone(), requests: inner.waiting.values().cloned().collect() }
+}
+
+/// `read_request`: the request `index`, where it waits.
+pub fn read(state: &Shared, index: u64) -> Result<Waiting, String> {
+    state.responses.lock().waiting.get(&index).cloned().ok_or_else(|| none(index))
+}
+
+/// `create_response`: rule 6.
+pub async fn respond(state: &Shared, index: u64, text: String) -> Result<(), String> {
+    let (id, answers) = {
+        let inner = state.responses.lock();
+        let Some(listening) = inner.listening.as_ref() else {
+            return Err("the tool is not listening, and a request is answered on the listen that heard it: `start_listen`, and the requests that still wait are sent again".to_string());
+        };
+        let Some(waiting) = inner.waiting.get(&index) else { return Err(none(index)) };
+        let Some(answers) = listening.answers.clone() else {
+            return Err("the listen ended, and is being opened again: the requests that still wait are sent again then, and are answered then".to_string());
+        };
+        (waiting.id.clone(), answers)
+    };
+    let taken = answers.respond(&id, text).await?;
+    // Rule 6: taken or not, it waits here no longer.
+    state.responses.lock().waiting.retain(|_, waiting| waiting.id != id);
+    match taken {
+        Taken::Delivered => Ok(()),
+        Taken::NotDelivered => Err(format!("request {index} was not answered by this: another answered it first, or its asker stopped waiting. It waits no longer")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::listen::fake::Fake;
+    use crate::state::faked;
+
+    fn account(subject: &str) -> Creator {
+        serde_json::from_value(json!({ "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": subject } })).expect("an account")
+    }
+
+    fn helper() -> Creator {
+        serde_json::from_value(json!({ "type": "agent", "template": "9f2c", "index": 3, "name": "helper" })).expect("an agent")
+    }
+
+    /// Let what was sent be heard: the task that hears runs between.
+    async fn heard(state: &Shared, waiting: usize) {
+        for _ in 0..200 {
+            if list(state).requests.len() == waiting {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{} requests wait, and {waiting} were to", list(state).requests.len());
+    }
+
+    /// Let every message that is to be sent be sent.
+    async fn told(fake: &Arc<Fake>, messages: usize) {
+        for _ in 0..200 {
+            if fake.messages().len() == messages {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{:?} was told, and {messages} messages were to be", fake.messages());
+    }
+
+    #[test]
+    fn a_sender_is_one_account_one_agent_or_one_tool() {
+        assert!(same(&account("ronald.alice"), &account("ronald.alice")) && !same(&account("ronald.alice"), &account("ronald.bob")));
+        // An agent is the same whatever it is named now.
+        let renamed: Creator = serde_json::from_value(json!({ "type": "agent", "template": "9f2c", "index": 3 })).expect("an agent");
+        let another: Creator = serde_json::from_value(json!({ "type": "agent", "template": "9f2c", "index": 4, "name": "helper" })).expect("an agent");
+        assert!(same(&helper(), &renamed) && !same(&helper(), &another) && !same(&helper(), &account("helper")));
+        let tool = |owner: serde_json::Value| serde_json::from_value::<Creator>(json!({ "type": "tool", "template": "77aa", "owner": owner })).expect("a tool");
+        let own = json!({ "agent": { "template": "9f2c", "index": 3 } });
+        assert!(same(&tool(own.clone()), &tool(own.clone())) && !same(&tool(own), &tool(json!("template"))));
+        // Whose requests are announced.
+        assert!(Senders::Any.announces(&helper()));
+        assert!(Senders::Allow(vec![helper()]).announces(&renamed) && !Senders::Allow(vec![helper()]).announces(&account("ronald.alice")));
+        assert!(!Senders::Allow(Vec::new()).announces(&helper()));
+        assert!(!Senders::Exclude(vec![helper()]).announces(&renamed) && Senders::Exclude(vec![helper()]).announces(&account("ronald.alice")));
+        // The senders are kept as they are written.
+        assert_eq!(serde_json::to_value(Senders::Any).expect("JSON"), json!("any"));
+        assert_eq!(serde_json::to_value(Senders::Exclude(vec![account("ronald.bob")])).expect("JSON")["exclude"][0]["identity"]["subject"], "ronald.bob");
+    }
+
+    #[test]
+    fn the_message_says_who_asks_and_nothing_more() {
+        assert_eq!(notice(&account("ronald.alice")), "<Responses>\nNew request from ronald.alice.\n</Responses>");
+        assert_eq!(notice(&helper()), "<Responses>\nNew request from helper.\n</Responses>");
+        let unnamed: Creator = serde_json::from_value(json!({ "type": "agent", "template": "9f2c", "index": 3 })).expect("an agent");
+        assert_eq!(named(&unnamed), "agent 3 of 9f2c");
+        let tool = |owner: serde_json::Value| serde_json::from_value::<Creator>(json!({ "type": "tool", "template": "77aa", "owner": owner })).expect("a tool");
+        assert_eq!(named(&tool(json!("template"))), "tool 77aa");
+        assert_eq!(named(&tool(json!({ "agent": { "template": "9f2c", "index": 3, "name": "helper" } }))), "tool 77aa of helper");
+    }
+
+    #[tokio::test]
+    async fn a_request_heard_is_listed_announced_once_read_and_answered() {
+        let (state, fake) = faked();
+        // Nothing is heard, and nothing listed, until the tool listens.
+        fake.ask("r1", "Deploy to production?", account("ronald.alice"));
+        assert_eq!(list(&state), Listed { listening: None, ended: None, requests: Vec::new() });
+        assert!(respond(&state, 0, "yes".to_string()).await.expect_err("not listening").contains("not listening"));
+        start(&state, Senders::Any).await.expect("listening");
+        // What waited at the daemon is sent when the listen opens.
+        heard(&state, 1).await;
+        told(&fake, 1).await;
+        let listed = list(&state);
+        assert_eq!((listed.listening.clone(), listed.requests[0].index, listed.requests[0].from.clone()), (Some(Senders::Any), 0, account("ronald.alice")));
+        assert_eq!(fake.messages(), ["<Responses>\nNew request from ronald.alice.\n</Responses>"]);
+        // It is told to the agent the tool is of.
+        assert_eq!(fake.told.lock().expect("told")[0].0.index, 2);
+        // One made while it listens is heard then.
+        fake.ask("r2", "And staging?", helper());
+        heard(&state, 2).await;
+        told(&fake, 2).await;
+        let second = read(&state, 1).expect("the second");
+        assert_eq!((second.index, second.from.clone(), serde_json::to_value(&second.request).expect("JSON")), (1, helper(), json!([{ "type": "text", "text": "And staging?" }])));
+        // An answer is put, and the request waits no longer.
+        respond(&state, 0, "yes".to_string()).await.expect("answered");
+        assert_eq!(*fake.answered.lock().expect("answered"), [("r1".to_string(), "yes".to_string())]);
+        assert_eq!(list(&state).requests.iter().map(|waiting| waiting.index).collect::<Vec<_>>(), [1]);
+        assert!(read(&state, 0).is_err() && respond(&state, 0, "again".to_string()).await.is_err());
+        assert!(respond(&state, 9, "x".to_string()).await.expect_err("no such request").contains("no request has index 9"));
+    }
+
+    #[tokio::test]
+    async fn a_request_withdrawn_waits_no_longer_and_an_answer_the_daemon_does_not_take_is_said() {
+        let (state, fake) = faked();
+        start(&state, Senders::Any).await.expect("listening");
+        fake.ask("r1", "One?", account("ronald.alice"));
+        fake.ask("r2", "Two?", account("ronald.alice"));
+        heard(&state, 2).await;
+        // Another answered it, or its asker went: it is gone, and the agent is not told.
+        fake.withdraw("r1");
+        heard(&state, 1).await;
+        assert!(read(&state, 0).is_err());
+        told(&fake, 2).await;
+        // One the daemon no longer has, that this has not heard is gone: not taken, and gone here.
+        fake.waiting.lock().expect("waiting").clear();
+        let refused = respond(&state, 1, "two".to_string()).await.expect_err("not taken");
+        assert!(refused.contains("another answered it first"), "{refused}");
+        assert!(list(&state).requests.is_empty() && fake.answered.lock().expect("answered").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_senders_say_who_is_announced_and_the_rest_are_listed_all_the_same() {
+        let (state, fake) = faked();
+        start(&state, Senders::Exclude(vec![helper()])).await.expect("listening");
+        fake.ask("r1", "From the helper", helper());
+        fake.ask("r2", "From alice", account("ronald.alice"));
+        heard(&state, 2).await;
+        told(&fake, 1).await;
+        assert_eq!(fake.messages(), ["<Responses>\nNew request from ronald.alice.\n</Responses>"]);
+        // The one that was not announced is read and answered as any is.
+        assert_eq!(read(&state, 0).expect("listed").from, helper());
+        respond(&state, 0, "noted".to_string()).await.expect("answered");
+        // Only the ones allowed.
+        stop(&state).await.expect("stopped");
+        start(&state, Senders::Allow(vec![helper()])).await.expect("listening");
+        fake.ask("r3", "From bob", account("ronald.bob"));
+        fake.ask("r4", "From the helper again", helper());
+        heard(&state, 3).await;
+        told(&fake, 2).await;
+        assert_eq!(fake.messages()[1], "<Responses>\nNew request from helper.\n</Responses>");
+    }
+
+    #[tokio::test]
+    async fn stopping_forgets_what_waits_and_starting_again_announces_nothing_twice() {
+        let (state, fake) = faked();
+        start(&state, Senders::Any).await.expect("listening");
+        // Starting while it listens is refused, and changes nothing.
+        assert!(start(&state, Senders::Allow(Vec::new())).await.expect_err("listening already").contains("`stop_listen` first"));
+        fake.ask("r1", "One?", account("ronald.alice"));
+        heard(&state, 1).await;
+        told(&fake, 1).await;
+        stop(&state).await.expect("stopped");
+        assert_eq!(list(&state), Listed { listening: None, ended: None, requests: Vec::new() });
+        assert!(stop(&state).await.expect_err("not listening").contains("not listening"));
+        // The daemon's listen is closed by the time the stop returns, and what waits there waits on.
+        assert!(!fake.open_now());
+        fake.ask("r2", "Two?", account("ronald.bob"));
+        // To mute a sender: stop, exclude it, and start again.
+        start(&state, Senders::Exclude(vec![account("ronald.bob")])).await.expect("listening");
+        heard(&state, 2).await;
+        // The one heard before has the index it had, and is not announced again; the new one is excluded.
+        let listed = list(&state);
+        assert_eq!(listed.requests.iter().map(|waiting| (waiting.index, waiting.from.clone())).collect::<Vec<_>>(), [(0, account("ronald.alice")), (1, account("ronald.bob"))]);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.messages().len(), 1);
+        assert_eq!(*fake.opened.lock().expect("opened"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_listen_the_daemon_refuses_is_the_tools_error_and_nothing_is_kept() {
+        let (state, fake) = faked();
+        *fake.refusal.lock().expect("refusal") = Some("the daemon has a listen of this tool's open already, and keeps one".to_string());
+        let refused = start(&state, Senders::Any).await.expect_err("refused");
+        assert!(refused.contains("not listening") && refused.contains("open already"), "{refused}");
+        assert_eq!(state.store.held().listening, None);
+        assert_eq!(list(&state).listening, None);
+        // And it may be started after.
+        start(&state, Senders::Any).await.expect("listening");
+        assert_eq!(state.store.held().listening, Some(Senders::Any));
+        // A database that cannot keep it refuses the start, and nothing listens.
+        stop(&state).await.expect("stopped");
+        state.store.held().broken = true;
+        assert!(start(&state, Senders::Any).await.is_err());
+        assert!(list(&state).listening.is_none() && !fake.open_now());
+    }
+
+    #[tokio::test]
+    async fn listening_that_was_kept_is_resumed_and_what_is_stopped_is_not() {
+        let (state, fake) = faked();
+        // Nothing kept: nothing resumed.
+        assert_eq!(resume(&state).await, Ok(false));
+        assert!(!fake.open_now());
+        // As a container that starts again finds it.
+        state.store.held().listening = Some(Senders::Exclude(vec![helper()]));
+        fake.ask("r1", "Waiting since before", account("ronald.alice"));
+        assert_eq!(resume(&state).await, Ok(true));
+        heard(&state, 1).await;
+        told(&fake, 1).await;
+        assert_eq!(list(&state).listening, Some(Senders::Exclude(vec![helper()])));
+        // A second resume does nothing, and a stop is kept.
+        assert_eq!(resume(&state).await, Ok(false));
+        stop(&state).await.expect("stopped");
+        assert_eq!(state.store.held().listening, None);
+        assert_eq!(resume(&state).await, Ok(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listen_that_ends_is_opened_again_and_says_why_until_it_is() {
+        let (state, fake) = faked();
+        start(&state, Senders::Any).await.expect("listening");
+        fake.ask("r1", "One?", account("ronald.alice"));
+        heard(&state, 1).await;
+        told(&fake, 1).await;
+        fake.end("the connection to the daemon was lost");
+        heard(&state, 0).await;
+        let listed = list(&state);
+        assert_eq!((listed.listening.clone(), listed.ended.as_deref()), (Some(Senders::Any), Some("the connection to the daemon was lost")));
+        // Until it is open again an answer has nowhere to be put.
+        assert!(respond(&state, 0, "yes".to_string()).await.is_err());
+        // It is opened again by itself, and what still waits is sent again, and not announced again.
+        tokio::time::sleep(AGAIN + Duration::from_secs(1)).await;
+        heard(&state, 1).await;
+        assert_eq!((list(&state).ended, *fake.opened.lock().expect("opened"), fake.messages().len()), (None, 2, 1));
+        respond(&state, 0, "yes".to_string()).await.expect("answered");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_could_not_be_announced_is_when_it_is_heard_again() {
+        let (state, fake) = faked();
+        *fake.mute.lock().expect("mute") = true;
+        start(&state, Senders::Any).await.expect("listening");
+        fake.ask("r1", "One?", account("ronald.alice"));
+        heard(&state, 1).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(fake.messages().is_empty());
+        stop(&state).await.expect("stopped");
+        *fake.mute.lock().expect("mute") = false;
+        start(&state, Senders::Any).await.expect("listening");
+        heard(&state, 1).await;
+        told(&fake, 1).await;
+    }
+}

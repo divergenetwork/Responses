@@ -1,0 +1,384 @@
+//! The daemon, as this tool asks of it: a listen opened, what is heard
+//! on it, an answer put, and its agent told.
+//!
+//! A request that is made of this tool reaches it only while it
+//! listens. The daemon keeps one listen for a tool, sends on it every
+//! request that waits when it opens and every one made after, and
+//! takes an answer on that same listen and no other.
+//!
+//! The rules:
+//!
+//! 1. **A listen that is refused is an error, and nothing more.** The
+//!    daemon says so on the listen itself, at once: it is waited for,
+//!    for [`GRACE`], before the listen is taken to be open.
+//! 2. **What is heard is told in order**: a request, with what names
+//!    it to the daemon; that one is withdrawn, since another answered
+//!    it or its asker stopped waiting; and, last, that the listen
+//!    ended, and why.
+//! 3. **Letting go of what is heard closes the listen.** The daemon
+//!    then sends this tool nothing, and what waits for it waits on.
+//! 4. **An answer is put on the listen that heard the request**, and
+//!    the daemon says whether it took it: it does not where the
+//!    request is no longer waiting.
+//! 5. **An agent is told something by a message**, as a chat message
+//!    from anyone is: one that is not running is started by it.
+
+use std::time::Duration;
+
+use diverge_sdk::container_proxy::inside::Client;
+use diverge_sdk::daemon::creator::Creator;
+use diverge_sdk::daemon::endpoints::agents::message;
+use diverge_sdk::daemon::endpoints::requests::RequestId;
+use diverge_sdk::daemon::endpoints::requests::listen;
+use diverge_sdk::daemon::endpoints::requests::listen::client::execute::Responder;
+use diverge_sdk::daemon::key;
+use diverge_sdk::daemon::reference;
+use futures_util::StreamExt as _;
+use rmcp::model::ContentBlock;
+use tokio::sync::mpsc;
+
+use crate::daemon::Daemon;
+
+/// How long a listen just opened is waited on for the daemon's
+/// refusal: rule 1.
+pub const GRACE: Duration = Duration::from_millis(400);
+
+/// A request that was made of this tool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    /// What names it to the daemon.
+    pub id: String,
+    /// The question: its content, in order, as it was written.
+    pub request: Vec<ContentBlock>,
+    /// Who asks.
+    pub from: Creator,
+}
+
+/// What is heard on a listen: rule 2.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// A request is made of this tool, or is sent it again.
+    Request(Asked),
+    /// The request of this id waits no longer.
+    Withdrawn(String),
+    /// The listen ended, and why: the last thing heard.
+    Ended(String),
+}
+
+/// Whether the daemon took an answer: rule 4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// It did: the request is answered.
+    Delivered,
+    /// It did not: the request was answered by another, or withdrawn.
+    NotDelivered,
+}
+
+/// Where an answer is put: the listen that is open.
+#[derive(Clone)]
+pub struct Answers {
+    /// The listen, on the daemon.
+    responder: Option<Responder>,
+    /// A fake, in a test.
+    #[cfg(test)]
+    fake: Option<std::sync::Arc<fake::Fake>>,
+}
+
+impl Answers {
+    /// Answer the request `id` with `text`: rule 4.
+    pub async fn respond(&self, id: &str, text: String) -> Result<Taken, String> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return Ok(fake.respond(id, text));
+        }
+        let Some(responder) = &self.responder else {
+            return Err("the listen is not open".to_string());
+        };
+        match responder.respond(RequestId(id.to_string()), vec![ContentBlock::text(text)]).await {
+            Ok(listen::server::channel_response::Frame::Delivered) => Ok(Taken::Delivered),
+            Ok(listen::server::channel_response::Frame::NotDelivered) => Ok(Taken::NotDelivered),
+            Err(error) => Err(format!("the daemon did not say whether it took the response: {error}")),
+        }
+    }
+}
+
+impl Answers {
+    /// Close the listen, and have the daemon know it is closed before
+    /// this returns: a listen opened next is then not a second one.
+    /// Rule 3 closes it too, in its own time.
+    pub async fn close(&self) {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.close();
+        }
+        if let Some(responder) = &self.responder {
+            let _ = responder.cancel().await;
+        }
+    }
+}
+
+/// A listen that is open: what is heard on it, and where an answer is
+/// put. Rule 3: let go of `heard`, and it is closed.
+pub struct Open {
+    /// What is heard, in order.
+    pub heard: mpsc::UnboundedReceiver<Heard>,
+    /// Where an answer is put.
+    pub answers: Answers,
+}
+
+/// What a listen is asked of: the daemon, or in a test, a fake.
+#[derive(Default)]
+pub struct Listen {
+    /// The daemon, over the connection kept.
+    daemon: Daemon,
+    /// A fake, which a test plays the daemon's part through: asked in
+    /// the daemon's place, where there is one.
+    #[cfg(test)]
+    fake: Option<std::sync::Arc<fake::Fake>>,
+}
+
+/// What one frame of a listen says, as [`Heard`]; nothing for one that
+/// says nothing to hear.
+fn heard(frame: listen::server::response::Frame) -> Heard {
+    use listen::server::response::Frame;
+    match frame {
+        Frame::Request(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, from: asked.from }),
+        Frame::Withdrawn(withdrawn) => Heard::Withdrawn(withdrawn.id.0),
+        Frame::AlreadyOpen => Heard::Ended("the daemon has a listen of this tool's open already, and keeps one".to_string()),
+        Frame::Forbidden => Heard::Ended("the daemon does not let this tool listen".to_string()),
+        Frame::Error(error) => Heard::Ended(format!("the daemon failed: {}", error.0)),
+    }
+}
+
+impl Listen {
+    /// Open a listen: rules 1 to 3.
+    pub async fn open(&self, client: &Client) -> Result<Open, String> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.open();
+        }
+        let request = listen::client::request::Frame { relay: None };
+        let (mut stream, responder) = self
+            .daemon
+            .open(client, "the listen", |handle| {
+                let request = request.clone();
+                async move { listen::client::execute::execute(&handle, &request).await }
+            })
+            .await?;
+        let (told, kept) = mpsc::unbounded_channel();
+        // Rule 1: a refusal is what the daemon says first, and at once.
+        match tokio::time::timeout(GRACE, stream.next()).await {
+            Err(_) => {}
+            Ok(Some(Ok(frame))) => match heard(frame) {
+                Heard::Ended(why) => return Err(why),
+                first => {
+                    let _ = told.send(first);
+                }
+            },
+            Ok(Some(Err(error))) => return Err(format!("the daemon did not open the listen: {error}")),
+            Ok(None) => return Err("the daemon ended the listen as it was opened".to_string()),
+        }
+        let closing = responder.clone();
+        tokio::spawn(async move {
+            loop {
+                let said = tokio::select! {
+                    // Rule 3: nobody hears any more, and the listen is closed.
+                    () = told.closed() => {
+                        let _ = closing.cancel().await;
+                        return;
+                    }
+                    frame = stream.next() => match frame {
+                        Some(Ok(frame)) => heard(frame),
+                        Some(Err(error)) => Heard::Ended(format!("the connection to the daemon was lost: {error}")),
+                        None => Heard::Ended("the daemon let the listen go".to_string()),
+                    },
+                };
+                // Rule 2.
+                let ended = matches!(said, Heard::Ended(_));
+                if told.send(said).is_err() || ended {
+                    let _ = closing.cancel().await;
+                    return;
+                }
+            }
+        });
+        Ok(Open {
+            heard: kept,
+            answers: Answers {
+                responder: Some(responder),
+                #[cfg(test)]
+                fake: None,
+            },
+        })
+    }
+
+    /// Tell `agent` the `text`, as a message to it: rule 5.
+    pub async fn tell(&self, client: &Client, agent: &key::Agent, text: String) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.tell(agent, text);
+        }
+        let request = message::client::request::Frame {
+            agent: reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index },
+            message: message::client::request::Message::Chat { content: vec![ContentBlock::text(text)] },
+            watch: None,
+            relay: None,
+        };
+        let answered = self
+            .daemon
+            .open(client, "the message", |handle| {
+                let request = request.clone();
+                async move { message::client::execute::execute(&handle, &request).await }
+            })
+            .await?;
+        match answered {
+            message::server::response::Frame::Delivered => Ok(()),
+            other => Err(format!("the daemon did not deliver the message: {}", serde_json::to_string(&other).unwrap_or_default())),
+        }
+    }
+}
+
+/// The daemon's part, played by a test.
+#[cfg(test)]
+pub mod fake {
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use super::*;
+
+    /// A daemon that opens every listen it is not told to refuse, sends
+    /// on it what waits and what the test has asked since, and takes an
+    /// answer to what still waits.
+    #[derive(Default)]
+    pub struct Fake {
+        /// The listen that is open, where one is: where what is heard
+        /// goes. `closed()` says it was let go.
+        pub listening: Mutex<Option<mpsc::UnboundedSender<Heard>>>,
+        /// The requests that wait: sent again on every listen opened.
+        pub waiting: Mutex<Vec<Asked>>,
+        /// What the next listen is refused with, where it is to be.
+        pub refusal: Mutex<Option<String>>,
+        /// How many listens were opened.
+        pub opened: Mutex<usize>,
+        /// Every answer the daemon took, and of which request.
+        pub answered: Mutex<Vec<(String, String)>>,
+        /// Every agent told something, and what, in order.
+        pub told: Mutex<Vec<(key::Agent, String)>>,
+        /// Whether telling an agent fails.
+        pub mute: Mutex<bool>,
+    }
+
+    fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl Listen {
+        /// What listens on `fake`, and on no daemon.
+        pub fn of(fake: Arc<Fake>) -> Listen {
+            Listen { fake: Some(fake), ..Listen::default() }
+        }
+    }
+
+    impl Fake {
+        /// Open a listen, or refuse it; one that is open already is
+        /// refused as the daemon refuses a second.
+        pub fn open(self: &Arc<Self>) -> Result<Open, String> {
+            if let Some(why) = held(&self.refusal).take() {
+                return Err(why);
+            }
+            let mut listening = held(&self.listening);
+            if listening.as_ref().is_some_and(|open| !open.is_closed()) {
+                return Err("the daemon has a listen of this tool's open already, and keeps one".to_string());
+            }
+            let (told, heard) = mpsc::unbounded_channel();
+            for asked in held(&self.waiting).iter() {
+                let _ = told.send(Heard::Request(asked.clone()));
+            }
+            *listening = Some(told);
+            *held(&self.opened) += 1;
+            Ok(Open { heard, answers: Answers { responder: None, fake: Some(self.clone()) } })
+        }
+
+        /// The listen is closed, by the tool's doing.
+        pub fn close(&self) {
+            held(&self.listening).take();
+        }
+
+        /// Whether a listen is open now.
+        pub fn open_now(&self) -> bool {
+            held(&self.listening).as_ref().is_some_and(|open| !open.is_closed())
+        }
+
+        /// A request is made of the tool: it waits, and is heard where
+        /// a listen is open.
+        pub fn ask(&self, id: &str, text: &str, from: Creator) {
+            let asked = Asked { id: id.to_string(), request: vec![ContentBlock::text(text)], from };
+            held(&self.waiting).push(asked.clone());
+            if let Some(open) = held(&self.listening).as_ref() {
+                let _ = open.send(Heard::Request(asked));
+            }
+        }
+
+        /// The request `id` waits no longer, and that is heard.
+        pub fn withdraw(&self, id: &str) {
+            held(&self.waiting).retain(|asked| asked.id != id);
+            if let Some(open) = held(&self.listening).as_ref() {
+                let _ = open.send(Heard::Withdrawn(id.to_string()));
+            }
+        }
+
+        /// The listen ends by the daemon's doing.
+        pub fn end(&self, why: &str) {
+            if let Some(open) = held(&self.listening).take() {
+                let _ = open.send(Heard::Ended(why.to_string()));
+            }
+        }
+
+        /// Take an answer to a request that waits, and to no other.
+        pub fn respond(&self, id: &str, text: String) -> Taken {
+            let mut waiting = held(&self.waiting);
+            match waiting.iter().position(|asked| asked.id == id) {
+                Some(at) => {
+                    waiting.remove(at);
+                    held(&self.answered).push((id.to_string(), text));
+                    Taken::Delivered
+                }
+                None => Taken::NotDelivered,
+            }
+        }
+
+        /// Tell an agent, or fail to.
+        pub fn tell(&self, agent: &key::Agent, text: String) -> Result<(), String> {
+            if *held(&self.mute) {
+                return Err("the daemon did not deliver the message".to_string());
+            }
+            held(&self.told).push((agent.clone(), text));
+            Ok(())
+        }
+
+        /// Every message told, in order.
+        pub fn messages(&self) -> Vec<String> {
+            held(&self.told).iter().map(|(_, text)| text.clone()).collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn what_the_daemon_says_on_a_listen_is_what_is_heard() {
+        use listen::server::response::Frame;
+        let from = json!({ "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": "ronald.alice" } });
+        let asked: Frame = Frame::Request(serde_json::from_value(json!({ "id": "7c0e", "request": [{ "type": "text", "text": "Deploy?" }], "from": from })).expect("a request"));
+        let Heard::Request(request) = heard(asked) else { panic!("a request is heard as one") };
+        assert_eq!((request.id.as_str(), request.request.len()), ("7c0e", 1));
+        assert_eq!(serde_json::to_value(&request.from).expect("JSON"), from);
+        let withdrawn = Frame::Withdrawn(serde_json::from_value(json!({ "id": "7c0e" })).expect("a withdrawal"));
+        assert_eq!(heard(withdrawn), Heard::Withdrawn("7c0e".to_string()));
+        // A refusal is the listen's end, in words that say whose it is.
+        assert!(matches!(heard(Frame::AlreadyOpen), Heard::Ended(why) if why.contains("open already")));
+        assert!(matches!(heard(Frame::Forbidden), Heard::Ended(why) if why.contains("does not let")));
+    }
+}
