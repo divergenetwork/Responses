@@ -82,17 +82,17 @@ pub fn all() -> Vec<Tool> {
         ),
         tool::<Nothing>(
             "list_requests",
-            "Whether the tool is listening, and the requests that wait for an answer. Answers `listening`, true or false; `senders`, whose requests are heard, while it listens: `any`, or `allow` or `exclude` with the senders; and `requests`, by index: each with its `index`, `from`, who asks, and `came`, when it was first heard. \
+            "Whether the tool is listening, and the requests that wait for an answer. Answers `listening`, true or false; `senders`, whose requests are heard, while it listens: `any`, or `allow` or `exclude` with the senders; and `requests`, by index: each with its `index`, `respondable`, whether it takes an answer, `from`, who asks, and `came`, when it was first heard. A request that takes no answer is listed too: it can be read, and not answered. \
              A request is listed from when it is heard until it is answered with `create_response`, or is withdrawn, which it is when another answers it first or whoever asked stops waiting: the agent is not told of that. While the tool does not listen, nothing is listed. \
              Where the listen ended by the daemon's doing, `ended` says why: the tool opens it again by itself, and the requests that still wait are listed again then.",
         ),
         tool::<Read>(
             "read_request",
-            "Read the question of a request that waits, by its `index`: a first text block, JSON with the request's `index`, `from`, who asks, and `came`, and after it the question's own content, as it was written. Reading changes nothing: the request waits until it is answered or withdrawn. One that does not wait is an error.",
+            "Read the question of a request that waits, by its `index`: a first text block, JSON with the request's `index`, `respondable`, whether it takes an answer, `from`, who asks, and `came`, and after it the question's own content, as it was written. Reading changes nothing: the request waits until it is answered or withdrawn. One that does not wait is an error.",
         ),
         tool::<Respond>(
             "create_response",
-            "Answer a request that waits, by its `index`: `response` is the answer, as text. Whoever asked is given it, and the request then waits no longer, here or for anyone else it was made of. \
+            "Answer a request that waits and takes an answer (`respondable`), by its `index`: `response` is the answer, as text. A request that takes no answer is refused. Whoever asked is given it, and the request then waits no longer, here or for anyone else it was made of. \
              Answers the `index` and `delivered`, true. Where another answered first, or whoever asked stopped waiting, the answer is not taken: that is an error which says so, and the request is gone from the list. A request is answered once, and an answer is not taken back.",
         ),
     ]
@@ -125,7 +125,7 @@ fn senders(start: Start) -> Result<Senders, String> {
 
 /// A request, as content: what it is, then the question's own.
 fn request(waiting: Waiting) -> Vec<ContentBlock> {
-    let of = json!({ "index": waiting.index, "from": waiting.from, "came": time(waiting.came) });
+    let of = json!({ "index": waiting.index, "respondable": waiting.respondable, "from": waiting.from, "came": time(waiting.came) });
     std::iter::once(ContentBlock::text(of.to_string())).chain(waiting.request).collect()
 }
 
@@ -152,7 +152,7 @@ async fn answer(state: &Shared, name: &str, arguments: JsonObject) -> Result<Ans
             if let Some(why) = &listed.ended {
                 stated["ended"] = json!(why);
             }
-            stated["requests"] = listed.requests.iter().map(|waiting| json!({ "index": waiting.index, "from": waiting.from, "came": time(waiting.came) })).collect();
+            stated["requests"] = listed.requests.iter().map(|waiting| json!({ "index": waiting.index, "respondable": waiting.respondable, "from": waiting.from, "came": time(waiting.came) })).collect();
             Answer::Value(stated)
         }
         "read_request" => {

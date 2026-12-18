@@ -126,6 +126,9 @@ pub struct Waiting {
     id: String,
     /// The question: its content, in order, as it was written.
     pub request: Vec<ContentBlock>,
+    /// Whether it takes an answer: one that takes none is listed and
+    /// read, and `create_response` refuses it.
+    pub respondable: bool,
     /// Who asks.
     pub from: Creator,
     /// When it was first heard.
@@ -238,7 +241,7 @@ async fn hear(state: &Shared, turn: u64, asked: Asked) {
         // twice at once is announced once.
         let announce = !known.announced;
         inner.known.insert(asked.id.clone(), Known { announced: true, ..known });
-        inner.waiting.insert(known.index, Waiting { index: known.index, id: asked.id.clone(), request: asked.request, from: asked.from.clone(), came: known.came });
+        inner.waiting.insert(known.index, Waiting { index: known.index, id: asked.id.clone(), request: asked.request, respondable: asked.respondable, from: asked.from.clone(), came: known.came });
         announce
     };
     if announce {
@@ -414,6 +417,9 @@ pub async fn respond(state: &Shared, index: u64, text: String) -> Result<(), Str
             return Err("the tool is not listening, and a request is answered on the listen that heard it: `start_listen`, and the requests that still wait are sent again".to_string());
         };
         let Some(waiting) = inner.waiting.get(&index) else { return Err(none(index)) };
+        if !waiting.respondable {
+            return Err(format!("request {index} takes no answer: it can be read, and it stands until whoever asked takes it back. Nobody's answer to it is taken"));
+        }
         let Some(answers) = listening.answers.clone() else {
             return Err("the listen ended, and is being opened again: the requests that still wait are sent again then, and are answered then".to_string());
         };

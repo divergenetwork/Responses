@@ -76,6 +76,9 @@ The agent then lists the requests, reads the question, and answers.
 - **A request gets one answer.** Where another answers first, or
   whoever asked stops waiting, it leaves the list, and the agent is
   not told.
+- **Some requests take no answer.** They are listed and read like any
+  other, marked `respondable: false`, and `create_response` refuses
+  them. Each stays listed until whoever asked takes it back.
 - **The agent chooses whose requests it hears**: only the senders it
   allows, or everyone but the ones it excludes. A request from anyone
   else is not listed and sends no message. It waits, and comes when

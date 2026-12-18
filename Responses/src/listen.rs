@@ -50,6 +50,9 @@ pub struct Asked {
     pub id: String,
     /// The question: its content, in order, as it was written.
     pub request: Vec<ContentBlock>,
+    /// Whether it takes an answer. One that takes none is heard and
+    /// read, and answered by nobody.
+    pub respondable: bool,
     /// Who asks.
     pub from: Creator,
 }
@@ -142,7 +145,7 @@ pub struct Listen {
 fn heard(frame: listen::server::response::Frame) -> Heard {
     use listen::server::response::Frame;
     match frame {
-        Frame::Request(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, from: asked.from }),
+        Frame::Request(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, respondable: asked.respondable, from: asked.from }),
         Frame::Withdrawn(withdrawn) => Heard::Withdrawn(withdrawn.id.0),
         Frame::AlreadyOpen => Heard::Ended("the daemon has a listen of this tool's open already, and keeps one".to_string()),
         Frame::Forbidden => Heard::Ended("the daemon does not let this tool listen".to_string()),
@@ -310,7 +313,7 @@ pub mod fake {
         /// A request is made of the tool: it waits, and is heard where
         /// a listen is open.
         pub fn ask(&self, id: &str, text: &str, from: Creator) {
-            let asked = Asked { id: id.to_string(), request: vec![ContentBlock::text(text)], from };
+            let asked = Asked { id: id.to_string(), request: vec![ContentBlock::text(text)], respondable: true, from };
             held(&self.waiting).push(asked.clone());
             if let Some(open) = held(&self.listening).as_ref() {
                 let _ = open.send(Heard::Request(asked));
@@ -371,9 +374,9 @@ mod tests {
     fn what_the_daemon_says_on_a_listen_is_what_is_heard() {
         use listen::server::response::Frame;
         let from = json!({ "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": "ronald.alice" } });
-        let asked: Frame = Frame::Request(serde_json::from_value(json!({ "id": "7c0e", "request": [{ "type": "text", "text": "Deploy?" }], "from": from })).expect("a request"));
+        let asked: Frame = Frame::Request(serde_json::from_value(json!({ "id": "7c0e", "request": [{ "type": "text", "text": "Deploy?" }], "respondable": false, "from": from })).expect("a request"));
         let Heard::Request(request) = heard(asked) else { panic!("a request is heard as one") };
-        assert_eq!((request.id.as_str(), request.request.len()), ("7c0e", 1));
+        assert_eq!((request.id.as_str(), request.request.len(), request.respondable), ("7c0e", 1, false));
         assert_eq!(serde_json::to_value(&request.from).expect("JSON"), from);
         let withdrawn = Frame::Withdrawn(serde_json::from_value(json!({ "id": "7c0e" })).expect("a withdrawal"));
         assert_eq!(heard(withdrawn), Heard::Withdrawn("7c0e".to_string()));
