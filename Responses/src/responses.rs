@@ -23,8 +23,8 @@
 //!    of any other sender is not taken in: it is not listed, not
 //!    announced, and not answered here. It waits at the daemon, and is
 //!    sent again on a listen whose senders take it.
-//! 6. **An answer is put on the listen that is open.** The daemon
-//!    takes it, or does not: it does not where another answered
+//! 6. **An answer is put by the request's id, while the tool
+//!    listens.** The daemon takes it, or does not: it does not where another answered
 //!    first, or the asker stopped waiting. Either way the request
 //!    waits here no longer.
 //! 7. **Listening is kept.** That the tool listens, and with which
@@ -386,8 +386,8 @@ pub async fn stop(state: &Shared) -> Result<(), String> {
         inner.waiting.clear();
         inner.listening.take()
     };
-    // The listen is closed before this returns, so that one started
-    // straight after is not a second: the daemon keeps one for a tool.
+    // The listen is closed before this returns, so that nothing it
+    // hears reaches the one started after.
     if let Some(listening) = listening {
         listening.hearing.abort();
         let _ = listening.hearing.await;
@@ -414,7 +414,7 @@ pub async fn respond(state: &Shared, index: u64, text: String) -> Result<(), Str
     let (id, answers) = {
         let inner = state.responses.lock();
         let Some(listening) = inner.listening.as_ref() else {
-            return Err("the tool is not listening, and a request is answered on the listen that heard it: `start_listen`, and the requests that still wait are sent again".to_string());
+            return Err("the tool is not listening, and answers only the requests it hears: `start_listen`, and the requests that still wait are listed again".to_string());
         };
         let Some(waiting) = inner.waiting.get(&index) else { return Err(none(index)) };
         if !waiting.respondable {
@@ -625,9 +625,9 @@ mod tests {
     #[tokio::test]
     async fn a_listen_the_daemon_refuses_is_the_tools_error_and_nothing_is_kept() {
         let (state, fake) = faked();
-        *fake.refusal.lock().expect("refusal") = Some("the daemon has a listen of this tool's open already, and keeps one".to_string());
+        *fake.refusal.lock().expect("refusal") = Some("the daemon does not let this tool list its requests".to_string());
         let refused = start(&state, Senders::Any).await.expect_err("refused");
-        assert!(refused.contains("not listening") && refused.contains("open already"), "{refused}");
+        assert!(refused.contains("not listening") && refused.contains("does not let"), "{refused}");
         assert_eq!(state.store.held().listening, None);
         assert_eq!(list(&state).listening, None);
         // And it may be started after.

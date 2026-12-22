@@ -1,10 +1,10 @@
 //! The daemon, as this tool asks of it: a listen opened, what is heard
 //! on it, an answer put, and its agent told.
 //!
-//! A request that is made of this tool reaches it only while it
-//! listens. The daemon keeps one listen for a tool, sends on it every
-//! request that waits when it opens and every one made after, and
-//! takes an answer on that same listen and no other.
+//! A listen is the daemon's list of the requests made of this tool,
+//! kept open: it lists every request that waits when it opens, then
+//! each made after, and each that waits no longer. An answer is put
+//! by the request's id, and the daemon takes it from any connection.
 //!
 //! The rules:
 //!
@@ -16,10 +16,10 @@
 //!    it or its asker stopped waiting; and, last, that the listen
 //!    ended, and why.
 //! 3. **Letting go of what is heard closes the listen.** The daemon
-//!    then sends this tool nothing, and what waits for it waits on.
-//! 4. **An answer is put on the listen that heard the request**, and
-//!    the daemon says whether it took it: it does not where the
-//!    request is no longer waiting.
+//!    then lists this tool nothing, and what waits for it waits on.
+//! 4. **An answer is put by the request's id**, and the daemon says
+//!    whether it took it: it does not where the request is no longer
+//!    waiting.
 //! 5. **An agent is told something by a message**, as a chat message
 //!    from anyone is: one that is not running is started by it.
 
@@ -28,12 +28,13 @@ use std::time::Duration;
 use diverge_sdk::container_proxy::inside::Client;
 use diverge_sdk::daemon::creator::Creator;
 use diverge_sdk::daemon::endpoints::agents::message;
+use diverge_sdk::daemon::client::Cancel;
 use diverge_sdk::daemon::endpoints::requests::RequestId;
-use diverge_sdk::daemon::endpoints::requests::listen;
-use diverge_sdk::daemon::endpoints::requests::listen::client::execute::Responder;
+use diverge_sdk::daemon::endpoints::requests::{list, respond};
 use diverge_sdk::daemon::key;
 use diverge_sdk::daemon::reference;
 use futures_util::StreamExt as _;
+use diverge_sdk::wire::client::handle::Handle;
 use rmcp::model::ContentBlock;
 use tokio::sync::mpsc;
 
@@ -77,11 +78,14 @@ pub enum Taken {
     NotDelivered,
 }
 
-/// Where an answer is put: the listen that is open.
+/// Where an answer is put: the connection the listen is on, and the
+/// listen, to close it by.
 #[derive(Clone)]
 pub struct Answers {
+    /// The connection to the daemon the listen was opened on.
+    handle: Option<Handle>,
     /// The listen, on the daemon.
-    responder: Option<Responder>,
+    listen: Option<Cancel>,
     /// A fake, in a test.
     #[cfg(test)]
     fake: Option<std::sync::Arc<fake::Fake>>,
@@ -94,12 +98,16 @@ impl Answers {
         if let Some(fake) = &self.fake {
             return Ok(fake.respond(id, text));
         }
-        let Some(responder) = &self.responder else {
+        let Some(handle) = &self.handle else {
             return Err("the listen is not open".to_string());
         };
-        match responder.respond(RequestId(id.to_string()), vec![ContentBlock::text(text)]).await {
-            Ok(listen::server::channel_response::Frame::Delivered) => Ok(Taken::Delivered),
-            Ok(listen::server::channel_response::Frame::NotDelivered) => Ok(Taken::NotDelivered),
+        use respond::server::response::Frame;
+        let request = respond::client::request::Frame { id: RequestId(id.to_string()), response: vec![ContentBlock::text(text)], relay: None, via: None };
+        match respond::client::execute::execute(handle, &request).await {
+            Ok(Frame::Responded) => Ok(Taken::Delivered),
+            Ok(Frame::NotFound | Frame::NotRespondable) => Ok(Taken::NotDelivered),
+            Ok(Frame::Forbidden) => Err("the daemon does not let this tool answer that request".to_string()),
+            Ok(Frame::Error(error)) => Err(format!("the daemon failed to take the response: {}", error.0)),
             Err(error) => Err(format!("the daemon did not say whether it took the response: {error}")),
         }
     }
@@ -114,8 +122,8 @@ impl Answers {
         if let Some(fake) = &self.fake {
             return fake.close();
         }
-        if let Some(responder) = &self.responder {
-            let _ = responder.cancel().await;
+        if let Some(listen) = &self.listen {
+            let _ = listen.cancel().await;
         }
     }
 }
@@ -141,16 +149,16 @@ pub struct Listen {
 }
 
 /// What one frame of a listen says, as [`Heard`]; nothing for one that
-/// says nothing to hear.
-fn heard(frame: listen::server::response::Frame) -> Heard {
-    use listen::server::response::Frame;
-    match frame {
-        Frame::Request(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, respondable: asked.respondable, from: asked.from }),
-        Frame::Withdrawn(withdrawn) => Heard::Withdrawn(withdrawn.id.0),
-        Frame::AlreadyOpen => Heard::Ended("the daemon has a listen of this tool's open already, and keeps one".to_string()),
-        Frame::Forbidden => Heard::Ended("the daemon does not let this tool listen".to_string()),
+/// says nothing to hear: the word that the list is whole.
+fn heard(frame: list::server::response::Frame) -> Option<Heard> {
+    use list::server::response::Frame;
+    Some(match frame {
+        Frame::Added(asked) | Frame::Changed(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, respondable: asked.respondable, from: asked.from }),
+        Frame::Removed(gone) => Heard::Withdrawn(gone.id.0),
+        Frame::Listed => return None,
+        Frame::Forbidden => Heard::Ended("the daemon does not let this tool list its requests".to_string()),
         Frame::Error(error) => Heard::Ended(format!("the daemon failed: {}", error.0)),
-    }
+    })
 }
 
 impl Listen {
@@ -160,12 +168,12 @@ impl Listen {
         if let Some(fake) = &self.fake {
             return fake.open();
         }
-        let request = listen::client::request::Frame { relay: None };
-        let (mut stream, responder) = self
+        let request = list::client::request::Frame { count: None, relay: None, via: None };
+        let (mut stream, listen, handle) = self
             .daemon
             .open(client, "the listen", |handle| {
                 let request = request.clone();
-                async move { listen::client::execute::execute(&handle, &request).await }
+                async move { list::client::execute::execute(&handle, &request).await.map(|(stream, listen)| (stream, listen, handle)) }
             })
             .await?;
         let (told, kept) = mpsc::unbounded_channel();
@@ -173,15 +181,16 @@ impl Listen {
         match tokio::time::timeout(GRACE, stream.next()).await {
             Err(_) => {}
             Ok(Some(Ok(frame))) => match heard(frame) {
-                Heard::Ended(why) => return Err(why),
-                first => {
+                Some(Heard::Ended(why)) => return Err(why),
+                Some(first) => {
                     let _ = told.send(first);
                 }
+                None => {}
             },
             Ok(Some(Err(error))) => return Err(format!("the daemon did not open the listen: {error}")),
             Ok(None) => return Err("the daemon ended the listen as it was opened".to_string()),
         }
-        let closing = responder.clone();
+        let closing = listen.clone();
         tokio::spawn(async move {
             loop {
                 let said = tokio::select! {
@@ -191,7 +200,10 @@ impl Listen {
                         return;
                     }
                     frame = stream.next() => match frame {
-                        Some(Ok(frame)) => heard(frame),
+                        Some(Ok(frame)) => match heard(frame) {
+                            Some(said) => said,
+                            None => continue,
+                        },
                         Some(Err(error)) => Heard::Ended(format!("the connection to the daemon was lost: {error}")),
                         None => Heard::Ended("the daemon let the listen go".to_string()),
                     },
@@ -207,7 +219,8 @@ impl Listen {
         Ok(Open {
             heard: kept,
             answers: Answers {
-                responder: Some(responder),
+                handle: Some(handle),
+                listen: Some(listen),
                 #[cfg(test)]
                 fake: None,
             },
@@ -225,6 +238,8 @@ impl Listen {
             message: message::client::request::Message::Chat { content: vec![ContentBlock::text(text)] },
             watch: None,
             relay: None,
+            account: None,
+            via: None,
         };
         let answered = self
             .daemon
@@ -281,23 +296,20 @@ pub mod fake {
     }
 
     impl Fake {
-        /// Open a listen, or refuse it; one that is open already is
-        /// refused as the daemon refuses a second.
+        /// Open a listen, or refuse it. The daemon lists to as many as
+        /// ask: the fake hears on the last opened.
         pub fn open(self: &Arc<Self>) -> Result<Open, String> {
             if let Some(why) = held(&self.refusal).take() {
                 return Err(why);
             }
             let mut listening = held(&self.listening);
-            if listening.as_ref().is_some_and(|open| !open.is_closed()) {
-                return Err("the daemon has a listen of this tool's open already, and keeps one".to_string());
-            }
             let (told, heard) = mpsc::unbounded_channel();
             for asked in held(&self.waiting).iter() {
                 let _ = told.send(Heard::Request(asked.clone()));
             }
             *listening = Some(told);
             *held(&self.opened) += 1;
-            Ok(Open { heard, answers: Answers { responder: None, fake: Some(self.clone()) } })
+            Ok(Open { heard, answers: Answers { handle: None, listen: None, fake: Some(self.clone()) } })
         }
 
         /// The listen is closed, by the tool's doing.
@@ -372,16 +384,18 @@ mod tests {
 
     #[test]
     fn what_the_daemon_says_on_a_listen_is_what_is_heard() {
-        use listen::server::response::Frame;
+        use list::server::response::Frame;
         let from = json!({ "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": "ronald.alice" } });
-        let asked: Frame = Frame::Request(serde_json::from_value(json!({ "id": "7c0e", "request": [{ "type": "text", "text": "Deploy?" }], "respondable": false, "from": from })).expect("a request"));
-        let Heard::Request(request) = heard(asked) else { panic!("a request is heard as one") };
-        assert_eq!((request.id.as_str(), request.request.len(), request.respondable), ("7c0e", 1, false));
-        assert_eq!(serde_json::to_value(&request.from).expect("JSON"), from);
-        let withdrawn = Frame::Withdrawn(serde_json::from_value(json!({ "id": "7c0e" })).expect("a withdrawal"));
-        assert_eq!(heard(withdrawn), Heard::Withdrawn("7c0e".to_string()));
+        let request = json!({ "id": "7c0e", "request": [{ "type": "text", "text": "Deploy?" }], "respondable": false, "from": from, "created": "2026-12-21T00:00:00Z" });
+        let asked = Frame::Added(serde_json::from_value(request.clone()).expect("a request"));
+        let Some(Heard::Request(heard_as)) = heard(asked) else { panic!("a request is heard as one") };
+        assert_eq!((heard_as.id.as_str(), heard_as.request.len(), heard_as.respondable), ("7c0e", 1, false));
+        assert_eq!(serde_json::to_value(&heard_as.from).expect("JSON"), from);
+        let withdrawn = Frame::Removed(serde_json::from_value(request).expect("a request"));
+        assert_eq!(heard(withdrawn), Some(Heard::Withdrawn("7c0e".to_string())));
+        // The list being whole is nothing to hear.
+        assert_eq!(heard(Frame::Listed), None);
         // A refusal is the listen's end, in words that say whose it is.
-        assert!(matches!(heard(Frame::AlreadyOpen), Heard::Ended(why) if why.contains("open already")));
-        assert!(matches!(heard(Frame::Forbidden), Heard::Ended(why) if why.contains("does not let")));
+        assert!(matches!(heard(Frame::Forbidden), Some(Heard::Ended(why)) if why.contains("does not let")));
     }
 }
