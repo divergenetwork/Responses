@@ -239,7 +239,6 @@ impl Listen {
             watch: None,
             relay: None,
             account: None,
-            
         };
         let answered = self
             .daemon
