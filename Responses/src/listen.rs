@@ -102,7 +102,7 @@ impl Answers {
             return Err("the listen is not open".to_string());
         };
         use respond::server::response::Frame;
-        let request = respond::client::request::Frame { id: RequestId(id.to_string()), response: vec![ContentBlock::text(text)], relay: None, via: None };
+        let request = respond::client::request::Frame { id: RequestId(id.to_string()), response: vec![ContentBlock::text(text)], relay: None };
         match respond::client::execute::execute(handle, &request).await {
             Ok(Frame::Responded) => Ok(Taken::Delivered),
             Ok(Frame::NotFound | Frame::NotRespondable) => Ok(Taken::NotDelivered),
@@ -168,7 +168,7 @@ impl Listen {
         if let Some(fake) = &self.fake {
             return fake.open();
         }
-        let request = list::client::request::Frame { count: None, relay: None, via: None };
+        let request = list::client::request::Frame { count: None, relay: None };
         let (mut stream, listen, handle) = self
             .daemon
             .open(client, "the listen", |handle| {
@@ -234,12 +234,12 @@ impl Listen {
             return fake.tell(agent, text);
         }
         let request = message::client::request::Frame {
-            agent: reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index },
+            agent: diverge_sdk::daemon::endpoints::agents::message::client::request::Recipient::Here(reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index }),
             message: message::client::request::Message::Chat { content: vec![ContentBlock::text(text)] },
             watch: None,
             relay: None,
             account: None,
-            via: None,
+            
         };
         let answered = self
             .daemon
