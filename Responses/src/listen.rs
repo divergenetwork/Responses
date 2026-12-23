@@ -1,23 +1,23 @@
-//! The daemon, as this tool asks of it: a listen opened, what is heard
+//! The civilization, as this tool asks of it: a listen opened, what is heard
 //! on it, an answer put, and its agent told.
 //!
-//! A listen is the daemon's list of the requests made of this tool,
+//! A listen is the civilization's list of the requests made of this tool,
 //! kept open: it lists every request that waits when it opens, then
 //! each made after, and each that waits no longer. An answer is put
-//! by the request's id, and the daemon takes it from any connection.
+//! by the request's id, and the civilization takes it from any connection.
 //!
 //! The rules:
 //!
 //! 1. **A listen that is refused is an error, and nothing more.** The
-//!    daemon says so on the listen itself, at once: it is waited for,
+//!    civilization says so on the listen itself, at once: it is waited for,
 //!    for [`GRACE`], before the listen is taken to be open.
 //! 2. **What is heard is told in order**: a request, with what names
-//!    it to the daemon; that one is withdrawn, since another answered
+//!    it to the civilization; that one is withdrawn, since another answered
 //!    it or its asker stopped waiting; and, last, that the listen
 //!    ended, and why.
-//! 3. **Letting go of what is heard closes the listen.** The daemon
+//! 3. **Letting go of what is heard closes the listen.** The civilization
 //!    then lists this tool nothing, and what waits for it waits on.
-//! 4. **An answer is put by the request's id**, and the daemon says
+//! 4. **An answer is put by the request's id**, and the civilization says
 //!    whether it took it: it does not where the request is no longer
 //!    waiting.
 //! 5. **An agent is told something by a message**, as a chat message
@@ -26,28 +26,28 @@
 use std::time::Duration;
 
 use diverge_sdk::container_proxy::inside::Client;
-use diverge_sdk::daemon::creator::Creator;
-use diverge_sdk::daemon::endpoints::agents::message;
-use diverge_sdk::daemon::client::Cancel;
-use diverge_sdk::daemon::endpoints::requests::RequestId;
-use diverge_sdk::daemon::endpoints::requests::{list, respond};
-use diverge_sdk::daemon::key;
-use diverge_sdk::daemon::reference;
+use diverge_sdk::civilization::creator::Creator;
+use diverge_sdk::civilization::endpoints::agents::message;
+use diverge_sdk::civilization::client::Cancel;
+use diverge_sdk::civilization::endpoints::requests::RequestId;
+use diverge_sdk::civilization::endpoints::requests::{list, respond};
+use diverge_sdk::civilization::key;
+use diverge_sdk::civilization::reference;
 use futures_util::StreamExt as _;
 use diverge_sdk::wire::client::handle::Handle;
 use rmcp::model::ContentBlock;
 use tokio::sync::mpsc;
 
-use crate::daemon::Daemon;
+use crate::civilization::Civilization;
 
-/// How long a listen just opened is waited on for the daemon's
+/// How long a listen just opened is waited on for the civilization's
 /// refusal: rule 1.
 pub const GRACE: Duration = Duration::from_millis(400);
 
 /// A request that was made of this tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
-    /// What names it to the daemon.
+    /// What names it to the civilization.
     pub id: String,
     /// The question: its content, in order, as it was written.
     pub request: Vec<ContentBlock>,
@@ -69,7 +69,7 @@ pub enum Heard {
     Ended(String),
 }
 
-/// Whether the daemon took an answer: rule 4.
+/// Whether the civilization took an answer: rule 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
     /// It did: the request is answered.
@@ -82,9 +82,9 @@ pub enum Taken {
 /// listen, to close it by.
 #[derive(Clone)]
 pub struct Answers {
-    /// The connection to the daemon the listen was opened on.
+    /// The connection to the civilization the listen was opened on.
     handle: Option<Handle>,
-    /// The listen, on the daemon.
+    /// The listen, on the civilization.
     listen: Option<Cancel>,
     /// A fake, in a test.
     #[cfg(test)]
@@ -106,15 +106,15 @@ impl Answers {
         match respond::client::execute::execute(handle, &request).await {
             Ok(Frame::Responded) => Ok(Taken::Delivered),
             Ok(Frame::NotFound | Frame::NotRespondable) => Ok(Taken::NotDelivered),
-            Ok(Frame::Forbidden) => Err("the daemon does not let this tool answer that request".to_string()),
-            Ok(Frame::Error(error)) => Err(format!("the daemon failed to take the response: {}", error.0)),
-            Err(error) => Err(format!("the daemon did not say whether it took the response: {error}")),
+            Ok(Frame::Forbidden) => Err("the civilization does not let this tool answer that request".to_string()),
+            Ok(Frame::Error(error)) => Err(format!("the civilization failed to take the response: {}", error.0)),
+            Err(error) => Err(format!("the civilization did not say whether it took the response: {error}")),
         }
     }
 }
 
 impl Answers {
-    /// Close the listen, and have the daemon know it is closed before
+    /// Close the listen, and have the civilization know it is closed before
     /// this returns: a listen opened next is then not a second one.
     /// Rule 3 closes it too, in its own time.
     pub async fn close(&self) {
@@ -137,13 +137,13 @@ pub struct Open {
     pub answers: Answers,
 }
 
-/// What a listen is asked of: the daemon, or in a test, a fake.
+/// What a listen is asked of: the civilization, or in a test, a fake.
 #[derive(Default)]
 pub struct Listen {
-    /// The daemon, over the connection kept.
-    daemon: Daemon,
-    /// A fake, which a test plays the daemon's part through: asked in
-    /// the daemon's place, where there is one.
+    /// The civilization, over the connection kept.
+    civilization: Civilization,
+    /// A fake, which a test plays the civilization's part through: asked in
+    /// the civilization's place, where there is one.
     #[cfg(test)]
     fake: Option<std::sync::Arc<fake::Fake>>,
 }
@@ -156,8 +156,8 @@ fn heard(frame: list::server::response::Frame) -> Option<Heard> {
         Frame::Added(asked) | Frame::Changed(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, respondable: asked.respondable, from: asked.from }),
         Frame::Removed(gone) => Heard::Withdrawn(gone.id.0),
         Frame::Listed => return None,
-        Frame::Forbidden => Heard::Ended("the daemon does not let this tool list its requests".to_string()),
-        Frame::Error(error) => Heard::Ended(format!("the daemon failed: {}", error.0)),
+        Frame::Forbidden => Heard::Ended("the civilization does not let this tool list its requests".to_string()),
+        Frame::Error(error) => Heard::Ended(format!("the civilization failed: {}", error.0)),
     })
 }
 
@@ -170,14 +170,14 @@ impl Listen {
         }
         let request = list::client::request::Frame { count: None, relay: None };
         let (mut stream, listen, handle) = self
-            .daemon
+            .civilization
             .open(client, "the listen", |handle| {
                 let request = request.clone();
                 async move { list::client::execute::execute(&handle, &request).await.map(|(stream, listen)| (stream, listen, handle)) }
             })
             .await?;
         let (told, kept) = mpsc::unbounded_channel();
-        // Rule 1: a refusal is what the daemon says first, and at once.
+        // Rule 1: a refusal is what the civilization says first, and at once.
         match tokio::time::timeout(GRACE, stream.next()).await {
             Err(_) => {}
             Ok(Some(Ok(frame))) => match heard(frame) {
@@ -187,8 +187,8 @@ impl Listen {
                 }
                 None => {}
             },
-            Ok(Some(Err(error))) => return Err(format!("the daemon did not open the listen: {error}")),
-            Ok(None) => return Err("the daemon ended the listen as it was opened".to_string()),
+            Ok(Some(Err(error))) => return Err(format!("the civilization did not open the listen: {error}")),
+            Ok(None) => return Err("the civilization ended the listen as it was opened".to_string()),
         }
         let closing = listen.clone();
         tokio::spawn(async move {
@@ -204,8 +204,8 @@ impl Listen {
                             Some(said) => said,
                             None => continue,
                         },
-                        Some(Err(error)) => Heard::Ended(format!("the connection to the daemon was lost: {error}")),
-                        None => Heard::Ended("the daemon let the listen go".to_string()),
+                        Some(Err(error)) => Heard::Ended(format!("the connection to the civilization was lost: {error}")),
+                        None => Heard::Ended("the civilization let the listen go".to_string()),
                     },
                 };
                 // Rule 2.
@@ -234,14 +234,14 @@ impl Listen {
             return fake.tell(agent, text);
         }
         let request = message::client::request::Frame {
-            agent: diverge_sdk::daemon::endpoints::agents::message::client::request::Recipient::Here(reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index }),
+            agent: diverge_sdk::civilization::endpoints::agents::message::client::request::Recipient::Here(reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index }),
             message: message::client::request::Message::Chat { content: vec![ContentBlock::text(text)] },
             watch: None,
             relay: None,
             account: None,
         };
         let answered = self
-            .daemon
+            .civilization
             .open(client, "the message", |handle| {
                 let request = request.clone();
                 async move { message::client::execute::execute(&handle, &request).await }
@@ -249,19 +249,19 @@ impl Listen {
             .await?;
         match answered {
             message::server::response::Frame::Delivered => Ok(()),
-            other => Err(format!("the daemon did not deliver the message: {}", serde_json::to_string(&other).unwrap_or_default())),
+            other => Err(format!("the civilization did not deliver the message: {}", serde_json::to_string(&other).unwrap_or_default())),
         }
     }
 }
 
-/// The daemon's part, played by a test.
+/// The civilization's part, played by a test.
 #[cfg(test)]
 pub mod fake {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
     use super::*;
 
-    /// A daemon that opens every listen it is not told to refuse, sends
+    /// A civilization that opens every listen it is not told to refuse, sends
     /// on it what waits and what the test has asked since, and takes an
     /// answer to what still waits.
     #[derive(Default)]
@@ -275,7 +275,7 @@ pub mod fake {
         pub refusal: Mutex<Option<String>>,
         /// How many listens were opened.
         pub opened: Mutex<usize>,
-        /// Every answer the daemon took, and of which request.
+        /// Every answer the civilization took, and of which request.
         pub answered: Mutex<Vec<(String, String)>>,
         /// Every agent told something, and what, in order.
         pub told: Mutex<Vec<(key::Agent, String)>>,
@@ -288,14 +288,14 @@ pub mod fake {
     }
 
     impl Listen {
-        /// What listens on `fake`, and on no daemon.
+        /// What listens on `fake`, and on no civilization.
         pub fn of(fake: Arc<Fake>) -> Listen {
             Listen { fake: Some(fake), ..Listen::default() }
         }
     }
 
     impl Fake {
-        /// Open a listen, or refuse it. The daemon lists to as many as
+        /// Open a listen, or refuse it. The civilization lists to as many as
         /// ask: the fake hears on the last opened.
         pub fn open(self: &Arc<Self>) -> Result<Open, String> {
             if let Some(why) = held(&self.refusal).take() {
@@ -339,7 +339,7 @@ pub mod fake {
             }
         }
 
-        /// The listen ends by the daemon's doing.
+        /// The listen ends by the civilization's doing.
         pub fn end(&self, why: &str) {
             if let Some(open) = held(&self.listening).take() {
                 let _ = open.send(Heard::Ended(why.to_string()));
@@ -362,7 +362,7 @@ pub mod fake {
         /// Tell an agent, or fail to.
         pub fn tell(&self, agent: &key::Agent, text: String) -> Result<(), String> {
             if *held(&self.mute) {
-                return Err("the daemon did not deliver the message".to_string());
+                return Err("the civilization did not deliver the message".to_string());
             }
             held(&self.told).push((agent.clone(), text));
             Ok(())
@@ -382,7 +382,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_daemon_says_on_a_listen_is_what_is_heard() {
+    fn what_the_civilization_says_on_a_listen_is_what_is_heard() {
         use list::server::response::Frame;
         let from = json!({ "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": "ronald.alice" } });
         let request = json!({ "id": "7c0e", "request": [{ "type": "text", "text": "Deploy?" }], "respondable": false, "from": from, "created": "2026-12-21T00:00:00Z" });

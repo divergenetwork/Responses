@@ -1,5 +1,5 @@
 //! `POST /register`: the registration, once, and what the tool asks of
-//! the daemon.
+//! the civilization.
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use diverge_sdk::container_proxy::inside::register::request::Request;
 use diverge_sdk::container_proxy::inside::register::response::Response;
-use diverge_sdk::daemon::key;
+use diverge_sdk::civilization::key;
 use diverge_sdk::shared::containers::request::Which;
 use diverge_sdk::shared::permission::{Grant, agents};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use crate::state::Shared;
 /// be read, and how long is waited between.
 const RESUMED: (u32, Duration) = (20, Duration::from_millis(500));
 
-/// What the tool asks of the daemon:
+/// What the tool asks of the civilization:
 ///
 /// - **To send a message to the agent that has it**, which is how its
 ///   agent is told a request has come. See
@@ -34,7 +34,7 @@ fn permissions() -> Vec<Grant> {
 }
 
 /// The agent a registration says this tool is of: the one that is told
-/// of a request. Its image's scope is `instance`, so the daemon
+/// of a request. Its image's scope is `instance`, so the civilization
 /// registers every tool of it with an agent as its owner, and the
 /// other arm is never taken: it is there because the owner is read
 /// from a value that has other shapes.
@@ -46,7 +46,7 @@ fn own(request: &Request) -> Result<key::Agent, String> {
 }
 
 /// Listen again, where the tool was listening when its container last
-/// stopped. Neither the database nor the daemon is reached until the
+/// stopped. Neither the database nor the civilization is reached until the
 /// registration is answered, so this is tried from then, and again
 /// while what is kept cannot be read.
 async fn resumed(state: Shared) {

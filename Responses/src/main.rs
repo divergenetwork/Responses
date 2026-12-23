@@ -21,7 +21,7 @@
 //! start. So the program listens before anything else.
 
 mod arguments;
-mod daemon;
+mod civilization;
 mod listen;
 mod mcp;
 mod register;

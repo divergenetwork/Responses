@@ -3,20 +3,20 @@
 use std::sync::{Arc, OnceLock};
 
 use diverge_sdk::container_proxy::inside::Client;
-use diverge_sdk::daemon::key;
+use diverge_sdk::civilization::key;
 
 use crate::listen::Listen;
 use crate::responses::Responses;
 use crate::store::Store;
 
-/// The container's own: its client of the proxy beside it, the daemon
+/// The container's own: its client of the proxy beside it, the civilization
 /// it listens on, its database, the requests that wait, and the agent
 /// it is of.
 #[derive(Default)]
 pub struct State {
-    /// The proxy, as one client: the daemon and Postgres.
+    /// The proxy, as one client: the civilization and Postgres.
     pub client: Client,
-    /// What a listen is asked of: the daemon, over a connection kept.
+    /// What a listen is asked of: the civilization, over a connection kept.
     pub listen: Listen,
     /// The indices, and whether the tool listens.
     pub store: Store,
@@ -30,7 +30,7 @@ pub struct State {
 /// The state, shared.
 pub type Shared = Arc<State>;
 
-/// A tool whose daemon is a fake and whose database is in memory, for
+/// A tool whose civilization is a fake and whose database is in memory, for
 /// a test, of the agent 2 of the template `aa11`: the tool, and the
 /// fake.
 #[cfg(test)]

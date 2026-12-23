@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use diverge_sdk::daemon::creator::Creator;
+use diverge_sdk::civilization::creator::Creator;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool};
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -84,7 +84,7 @@ pub fn all() -> Vec<Tool> {
             "list_requests",
             "Whether the tool is listening, and the requests that wait for an answer. Answers `listening`, true or false; `senders`, whose requests are heard, while it listens: `any`, or `allow` or `exclude` with the senders; and `requests`, by index: each with its `index`, `respondable`, whether it takes an answer, `from`, who asks, and `came`, when it was first heard. A request that takes no answer is listed too: it can be read, and not answered. \
              A request is listed from when it is heard until it is answered with `create_response`, or is withdrawn, which it is when another answers it first or whoever asked stops waiting: the agent is not told of that. While the tool does not listen, nothing is listed. \
-             Where the listen ended by the daemon's doing, `ended` says why: the tool opens it again by itself, and the requests that still wait are listed again then.",
+             Where the listen ended by the civilization's doing, `ended` says why: the tool opens it again by itself, and the requests that still wait are listed again then.",
         ),
         tool::<Read>(
             "read_request",

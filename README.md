@@ -36,11 +36,11 @@ What follows is for working on this repository.
 
 ## How it is built
 
-`Responses/src/listen.rs` is the daemon's side: the daemon's list of
+`Responses/src/listen.rs` is the civilization's side: the civilization's list of
 the requests made of the tool, kept open, what is heard on it, and an
 answer put by a request's id.
 `Responses/src/responses.rs` is the rest: the requests that wait, the
-senders, and what is announced. Its tests play the daemon's part, and
+senders, and what is announced. Its tests play the civilization's part, and
 need no database: what is kept has a store in memory for them.
 
 ## Releasing

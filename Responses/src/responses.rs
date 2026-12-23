@@ -4,33 +4,33 @@
 //! The rules:
 //!
 //! 1. **The tool listens only while its agent has it listen.**
-//!    [`start`] opens the daemon's listen, and [`stop`] closes it.
+//!    [`start`] opens the civilization's listen, and [`stop`] closes it.
 //!    Starting while it listens is an error: the senders are the
 //!    listen's own, and are changed by stopping and starting again.
-//! 2. **A request that waits is in memory, and at the daemon.** One is
+//! 2. **A request that waits is in memory, and at the civilization.** One is
 //!    listed from when it is heard until it is answered here, or is
-//!    withdrawn. Stopping forgets them all, and the daemon keeps each
+//!    withdrawn. Stopping forgets them all, and the civilization keeps each
 //!    for as long as its asker waits: a listen opened again is sent
 //!    every one that still does.
 //! 3. **A request is known by its index**, which the database draws,
 //!    and no index names two requests: see [`store`](crate::store). A
-//!    request the daemon sends again has the index it had.
+//!    request the civilization sends again has the index it had.
 //! 4. **A request is announced to the agent once**, by a message,
 //!    [`notice`], which says who asks and nothing more. One that the
-//!    daemon sends again is not announced again.
+//!    civilization sends again is not announced again.
 //! 5. **The senders say whose requests are heard**: everyone's, only
 //!    the ones allowed, or everyone's but the ones excluded. A request
 //!    of any other sender is not taken in: it is not listed, not
-//!    announced, and not answered here. It waits at the daemon, and is
+//!    announced, and not answered here. It waits at the civilization, and is
 //!    sent again on a listen whose senders take it.
 //! 6. **An answer is put by the request's id, while the tool
-//!    listens.** The daemon takes it, or does not: it does not where another answered
+//!    listens.** The civilization takes it, or does not: it does not where another answered
 //!    first, or the asker stopped waiting. Either way the request
 //!    waits here no longer.
 //! 7. **Listening is kept.** That the tool listens, and with which
 //!    senders, is kept in the database, and a container that starts
 //!    again listens again: [`resume`].
-//! 8. **A listen that ends by the daemon's doing is opened again**,
+//! 8. **A listen that ends by the civilization's doing is opened again**,
 //!    every [`AGAIN`], for as long as the tool is to listen. Why it
 //!    last ended is said in the list.
 
@@ -39,8 +39,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use diverge_sdk::daemon::creator::Creator;
-use diverge_sdk::daemon::key;
+use diverge_sdk::civilization::creator::Creator;
+use diverge_sdk::civilization::key;
 use rmcp::model::ContentBlock;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -107,7 +107,7 @@ pub fn named(from: &Creator) -> String {
         Creator::Tool(tool) => match &tool.owner {
             key::Owner::Agent(owner) => format!("tool {} of {}", tool.template, agent(owner.name.as_deref(), &owner.template, owner.index)),
             key::Owner::Template => format!("tool {}", tool.template),
-            key::Owner::Daemon(_) => format!("tool {} of another daemon", tool.template),
+            key::Owner::Civilization(_) => format!("tool {} of another civilization", tool.template),
         },
     }
 }
@@ -122,7 +122,7 @@ pub fn notice(from: &Creator) -> String {
 pub struct Waiting {
     /// Its index.
     pub index: u64,
-    /// What names it to the daemon.
+    /// What names it to the civilization.
     id: String,
     /// The question: its content, in order, as it was written.
     pub request: Vec<ContentBlock>,
@@ -135,7 +135,7 @@ pub struct Waiting {
     pub came: DateTime<Utc>,
 }
 
-/// What is remembered of a request, by what names it to the daemon,
+/// What is remembered of a request, by what names it to the civilization,
 /// after it stopped waiting here: rules 3 and 4.
 #[derive(Debug, Clone, Copy)]
 struct Known {
@@ -163,7 +163,7 @@ struct Inner {
     /// Counts every start and stop, so that what a listen of before
     /// hears is told apart, and dropped.
     turn: u64,
-    /// Why the listen last ended by the daemon's doing: rule 8.
+    /// Why the listen last ended by the civilization's doing: rule 8.
     ended: Option<String>,
     /// The requests that wait, by index: rule 2.
     waiting: BTreeMap<u64, Waiting>,
@@ -189,7 +189,7 @@ impl Responses {
 pub struct Listed {
     /// The senders, while the tool listens.
     pub listening: Option<Senders>,
-    /// Why the listen last ended by the daemon's doing, where it did
+    /// Why the listen last ended by the civilization's doing, where it did
     /// and is not open again.
     pub ended: Option<String>,
     /// The requests that wait, by index.
@@ -218,7 +218,7 @@ async fn hear(state: &Shared, turn: u64, asked: Asked) {
         Some(known) => known,
         None => {
             // A request that can be given no index is not taken in: it
-            // waits at the daemon, and is sent again on the next listen.
+            // waits at the civilization, and is sent again on the next listen.
             let Ok(index) = state.store.next(&state.client).await else { return };
             Known { index, came: Utc::now(), announced: false }
         }
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(list(&state), Listed { listening: None, ended: None, requests: Vec::new() });
         assert!(respond(&state, 0, "yes".to_string()).await.expect_err("not listening").contains("not listening"));
         start(&state, Senders::Any).await.expect("listening");
-        // What waited at the daemon is sent when the listen opens.
+        // What waited at the civilization is sent when the listen opens.
         heard(&state, 1).await;
         told(&fake, 1).await;
         let listed = list(&state);
@@ -536,7 +536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_withdrawn_waits_no_longer_and_an_answer_the_daemon_does_not_take_is_said() {
+    async fn a_request_withdrawn_waits_no_longer_and_an_answer_the_civilization_does_not_take_is_said() {
         let (state, fake) = faked();
         start(&state, Senders::Any).await.expect("listening");
         fake.ask("r1", "One?", account("ronald.alice"));
@@ -547,7 +547,7 @@ mod tests {
         heard(&state, 1).await;
         assert!(read(&state, 0).is_err());
         told(&fake, 2).await;
-        // One the daemon no longer has, that this has not heard is gone: not taken, and gone here.
+        // One the civilization no longer has, that this has not heard is gone: not taken, and gone here.
         fake.waiting.lock().expect("waiting").clear();
         let refused = respond(&state, 1, "two".to_string()).await.expect_err("not taken");
         assert!(refused.contains("another answered it first"), "{refused}");
@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(listed.requests.iter().map(|waiting| (waiting.index, waiting.from.clone())).collect::<Vec<_>>(), [(0, account("ronald.alice"))]);
         assert!(read(&state, 1).is_err() && respond(&state, 1, "x".to_string()).await.is_err());
         respond(&state, 0, "noted".to_string()).await.expect("answered");
-        // It still waits at the daemon, and is heard on a listen that takes its sender: only the ones allowed.
+        // It still waits at the civilization, and is heard on a listen that takes its sender: only the ones allowed.
         stop(&state).await.expect("stopped");
         start(&state, Senders::Allow(vec![helper()])).await.expect("listening");
         heard(&state, 1).await;
@@ -600,7 +600,7 @@ mod tests {
         stop(&state).await.expect("stopped");
         assert_eq!(list(&state), Listed { listening: None, ended: None, requests: Vec::new() });
         assert!(stop(&state).await.expect_err("not listening").contains("not listening"));
-        // The daemon's listen is closed by the time the stop returns, and what waits there waits on.
+        // The civilization's listen is closed by the time the stop returns, and what waits there waits on.
         assert!(!fake.open_now());
         fake.ask("r2", "Two?", account("ronald.bob"));
         // To mute a sender: stop, exclude it, and start again.
@@ -623,9 +623,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listen_the_daemon_refuses_is_the_tools_error_and_nothing_is_kept() {
+    async fn a_listen_the_civilization_refuses_is_the_tools_error_and_nothing_is_kept() {
         let (state, fake) = faked();
-        *fake.refusal.lock().expect("refusal") = Some("the daemon does not let this tool list its requests".to_string());
+        *fake.refusal.lock().expect("refusal") = Some("the civilization does not let this tool list its requests".to_string());
         let refused = start(&state, Senders::Any).await.expect_err("refused");
         assert!(refused.contains("not listening") && refused.contains("does not let"), "{refused}");
         assert_eq!(state.store.held().listening, None);
@@ -667,10 +667,10 @@ mod tests {
         fake.ask("r1", "One?", account("ronald.alice"));
         heard(&state, 1).await;
         told(&fake, 1).await;
-        fake.end("the connection to the daemon was lost");
+        fake.end("the connection to the civilization was lost");
         heard(&state, 0).await;
         let listed = list(&state);
-        assert_eq!((listed.listening.clone(), listed.ended.as_deref()), (Some(Senders::Any), Some("the connection to the daemon was lost")));
+        assert_eq!((listed.listening.clone(), listed.ended.as_deref()), (Some(Senders::Any), Some("the connection to the civilization was lost")));
         // Until it is open again an answer has nowhere to be put.
         assert!(respond(&state, 0, "yes".to_string()).await.is_err());
         // It is opened again by itself, and what still waits is sent again, and not announced again.

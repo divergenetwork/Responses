@@ -17,7 +17,7 @@
 //!    reads it, and listens again: see
 //!    [`resume`](crate::responses::resume).
 //! 3. **No request is kept.** One that waits is in the program's
-//!    memory, and at the daemon: see [`responses`](crate::responses).
+//!    memory, and at the civilization: see [`responses`](crate::responses).
 
 use diverge_sdk::container_proxy::inside::{Client, Scope};
 use sqlx::postgres::PgPoolOptions;
