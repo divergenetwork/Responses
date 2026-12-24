@@ -107,7 +107,6 @@ pub fn named(from: &Creator) -> String {
         Creator::Tool(tool) => match &tool.owner {
             key::Owner::Agent(owner) => format!("tool {} of {}", tool.template, agent(owner.name.as_deref(), &owner.template, owner.index)),
             key::Owner::Template => format!("tool {}", tool.template),
-            key::Owner::Civilization(_) => format!("tool {} of another civilization", tool.template),
         },
     }
 }
