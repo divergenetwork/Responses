@@ -8,8 +8,7 @@ lets an agent ask.
 | | |
 |---|---|
 | **Image** | [`registry.diverge.network/diverge/responses`](https://diverge.network/registry/diverge/responses) |
-| **Folder** | [`Responses`](Responses) |
-| **Document** | [`Responses/.diverge/DIVERGE.md`](Responses/.diverge/DIVERGE.md) |
+| **Document** | [`.diverge/DIVERGE.md`](.diverge/DIVERGE.md) |
 
 An agent turns listening on, is sent a message when a request comes,
 and answers it.
@@ -29,24 +28,24 @@ New request from ronald.alice.
 ```
 
 A request reaches an agent's Responses only when it is made of that
-tool. The [document](Responses/.diverge/DIVERGE.md) says how to give
+tool. The [document](.diverge/DIVERGE.md) says how to give
 it to an agent, and how to ask one.
 
 What follows is for working on this repository.
 
 ## How it is built
 
-`Responses/src/listen.rs` is the civilization's side: the civilization's list of
+`src/listen.rs` is the civilization's side: the civilization's list of
 the requests made of the tool, kept open, what is heard on it, and an
 answer put by a request's id.
-`Responses/src/responses.rs` is the rest: the requests that wait, the
+`src/responses.rs` is the rest: the requests that wait, the
 senders, and what is announced. Its tests play the civilization's part, and
 need no database: what is kept has a store in memory for them.
 
 ## Releasing
 
 By hand, from Actions: **release responses**. The version is the
-`version` in [`Responses/Cargo.toml`](Responses/Cargo.toml).
+`version` in [`Cargo.toml`](Cargo.toml).
 
 ## License
 

@@ -3,10 +3,10 @@
 # The container proxy is NOT in this image. The provider puts it beside
 # the program at run time.
 #
-# Build from the repository's root, which is the context, since the
-# crate is a member of the workspace there:
+# Build from the repository's root, which is the context, and is the
+# crate's own folder:
 #
-#     podman build -f Responses/Containerfile .
+#     podman build -f Containerfile .
 #
 # The Diverge SDK comes from crates.io, so the build needs the network
 # and nothing else beside the repository.
@@ -24,7 +24,8 @@ RUN apk add --no-cache build-base
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
-COPY Responses Responses
+COPY src src
+COPY .diverge .diverge
 
 RUN cargo build --release --locked -p responses
 
@@ -36,7 +37,7 @@ COPY --from=build /build/target/release/responses /usr/local/bin/responses
 # What the image says of itself: its type, its name, the schema of its
 # arguments, what it needs. Copied from the source, the same bytes on
 # every platform.
-COPY Responses/.diverge /.diverge
+COPY .diverge /.diverge
 
 # The program's own server, on the loopback: 8080, or whatever `PORT`
 # names. Nothing is exposed: the proxy is the only thing that dials
