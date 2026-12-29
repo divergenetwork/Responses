@@ -323,7 +323,10 @@ impl Drop for Starting<'_> {
 async fn begin(state: &Shared, senders: Senders, keep: bool) -> Result<(), String> {
     let _starting = {
         let mut inner = state.responses.lock();
-        if inner.listening.is_some() || inner.starting {
+        if inner.starting {
+            return Err("the tool is starting to listen already, and waits for the civilization to allow it".to_string());
+        }
+        if inner.listening.is_some() {
             return Err("the tool is listening already: `stop_listen` first, and then `start_listen` with the senders wanted".to_string());
         }
         inner.starting = true;

@@ -53,7 +53,8 @@ or list it in the `tools` of an agent template:
   [What it is allowed to do](#what-it-is-allowed-to-do).
 - **Each agent has a Responses of its own.** One template serves them all.
 
-Nothing is heard until the agent calls `start_listen`. Tell it to.
+Nothing is heard until the agent calls `start_listen`. Tell it to. The
+call answers once the authorizer has decided.
 
 ## What an agent does with it
 

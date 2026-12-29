@@ -8,9 +8,10 @@
 //!
 //! The rules:
 //!
-//! 1. **A listen that is refused is an error, and nothing more.** The
-//!    civilization says so on the listen itself, at once: it is waited for,
-//!    for [`GRACE`], before the listen is taken to be open.
+//! 1. **A listen is open once the civilization has answered on it.** Its
+//!    first word is a request that waits, or that the list is whole, and
+//!    the listen is authorized; or it is why it is not. That word is
+//!    waited for, however long the authorizer takes: see [`begun`].
 //! 2. **What is heard is told in order**: a request, with what names
 //!    it to the civilization; that one is withdrawn, since another answered
 //!    it or its asker stopped waiting; and, last, that the listen
@@ -25,7 +26,7 @@
 //! 6. **Each request says why it is made**, for the authorizer that
 //!    decides it: [`LISTENING`], [`ANSWERING`] and [`TELLING`].
 
-use std::time::Duration;
+use std::fmt::Display;
 
 use diverge_sdk::container_proxy::inside::Client;
 use diverge_sdk::civilization::creator::Creator;
@@ -35,16 +36,12 @@ use diverge_sdk::civilization::endpoints::requests::RequestId;
 use diverge_sdk::civilization::endpoints::requests::{list, respond};
 use diverge_sdk::civilization::key;
 use diverge_sdk::civilization::reference;
-use futures_util::StreamExt as _;
+use futures_util::{Stream, StreamExt as _};
 use diverge_sdk::wire::client::handle::Handle;
 use rmcp::model::ContentBlock;
 use tokio::sync::mpsc;
 
 use crate::civilization::Civilization;
-
-/// How long a listen just opened is waited on for the civilization's
-/// refusal: rule 1.
-pub const GRACE: Duration = Duration::from_millis(400);
 
 /// Why the tool lists its requests: rule 6.
 const LISTENING: &str = "Listening for the requests made of this Responses, as its agent asked";
@@ -176,6 +173,20 @@ fn heard(frame: list::server::response::Frame) -> Option<Heard> {
     })
 }
 
+/// Wait for the civilization's first word on a listen: rule 1. The
+/// request it is, or nothing where it is that the list is whole; or why
+/// the listen is not open.
+async fn begun<E: Display>(stream: &mut (impl Stream<Item = Result<list::server::response::Frame, E>> + Unpin)) -> Result<Option<Heard>, String> {
+    match stream.next().await {
+        Some(Ok(frame)) => match heard(frame) {
+            Some(Heard::Ended(why)) => Err(why),
+            first => Ok(first),
+        },
+        Some(Err(error)) => Err(format!("the civilization did not open the listen: {error}")),
+        None => Err("the civilization ended the listen as it was opened".to_string()),
+    }
+}
+
 impl Listen {
     /// Open a listen: rules 1 to 3.
     pub async fn open(&self, client: &Client) -> Result<Open, String> {
@@ -192,18 +203,9 @@ impl Listen {
             })
             .await?;
         let (told, kept) = mpsc::unbounded_channel();
-        // Rule 1: a refusal is what the civilization says first, and at once.
-        match tokio::time::timeout(GRACE, stream.next()).await {
-            Err(_) => {}
-            Ok(Some(Ok(frame))) => match heard(frame) {
-                Some(Heard::Ended(why)) => return Err(why),
-                Some(first) => {
-                    let _ = told.send(first);
-                }
-                None => {}
-            },
-            Ok(Some(Err(error))) => return Err(format!("the civilization did not open the listen: {error}")),
-            Ok(None) => return Err("the civilization ended the listen as it was opened".to_string()),
+        // Rule 1.
+        if let Some(first) = begun(&mut stream).await? {
+            let _ = told.send(first);
         }
         let closing = listen.clone();
         tokio::spawn(async move {
@@ -395,6 +397,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listen_is_open_once_the_civilization_answers_however_long_that_takes() {
+        use list::server::response::Frame;
+        use std::time::Duration;
+        // An authorizer that takes an hour, and then says `word`.
+        let after = |word: Option<Result<Frame, String>>| {
+            Box::pin(futures_util::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                word
+            }).filter_map(|word| async move { word }))
+        };
+        let mut undecided = after(Some(Ok(Frame::Listed)));
+        // Silence is no answer, and is not taken for one.
+        assert!(tokio::time::timeout(Duration::from_secs(3599), begun(&mut undecided)).await.is_err());
+        assert_eq!(begun(&mut undecided).await, Ok(None));
+        // A refusal is as good an hour later, and is no listen.
+        for (word, why) in [
+            (Some(Ok(Frame::Unauthorized)), "not authorized"),
+            (Some(Ok(Frame::UnauthorizedWithMessage("not on Sundays".to_string()))), "not on Sundays"),
+            (Some(Err("lost".to_string())), "did not open the listen: lost"),
+            (None, "ended the listen"),
+        ] {
+            assert!(begun(&mut after(word)).await.expect_err("not open").contains(why), "{why}");
+        }
+        // A request that waits is the first word where one does, and is heard.
+        let request = json!({ "id": "7c0e", "request": [], "respondable": true, "from": { "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": "ronald.alice" } }, "created": "2026-12-21T00:00:00Z" });
+        assert!(matches!(begun(&mut after(Some(Ok(Frame::Added(serde_json::from_value(request).expect("a request")))))).await, Ok(Some(Heard::Request(_)))));
+    }
 
     #[test]
     fn what_the_civilization_says_on_a_listen_is_what_is_heard() {
