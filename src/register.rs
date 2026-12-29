@@ -16,9 +16,9 @@ use crate::arguments::Arguments;
 use crate::responses;
 use crate::state::Shared;
 
-/// How many times listening is resumed, where what is kept could not
-/// be read, and how long is waited between.
-const RESUMED: (u32, Duration) = (20, Duration::from_millis(500));
+/// How long is waited before what is kept is read, and again where it
+/// could not be.
+const RESUMED: Duration = Duration::from_millis(500);
 
 /// The agent a registration says this tool is of: the one that is told
 /// of a request. Its image's scope is `instance`, so the civilization
@@ -37,8 +37,8 @@ fn own(request: &Request) -> Result<key::Agent, String> {
 /// registration is answered, so this is tried from then, and again
 /// while what is kept cannot be read.
 async fn resumed(state: Shared) {
-    for _ in 0..RESUMED.0 {
-        tokio::time::sleep(RESUMED.1).await;
+    loop {
+        tokio::time::sleep(RESUMED).await;
         if responses::resume(&state).await.is_ok() {
             return;
         }

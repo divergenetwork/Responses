@@ -31,7 +31,8 @@
 //!    senders, is kept in the database, and a container that starts
 //!    again listens again: [`resume`].
 //! 8. **A listen that ends by the civilization's doing is opened again**,
-//!    every [`AGAIN`], for as long as the tool is to listen. Why it
+//!    every [`AGAIN`], for as long as the tool is to listen, and so is
+//!    one that a container starting again fails to open. Why it
 //!    last ended is said in the list.
 //! 9. **A listen that is refused is not asked for again.** Where the
 //!    authorizer refuses one the tool opens by itself, under rule 7 or
@@ -290,12 +291,48 @@ async fn halt(state: &Shared, turn: u64, why: String) {
     }
 }
 
-/// Hear the listen `open`, of `turn`, until the tool stops listening:
-/// rules 2, 8 and 9.
-async fn hearing(state: Shared, turn: u64, mut open: Open) {
+/// Open the listen of `turn`, however often that fails: rules 8 and 9.
+/// Nothing where it was refused, or the tool stopped or started since.
+async fn opened(state: &Shared, turn: u64) -> Option<Open> {
     loop {
+        let why = match state.listen.open(&state.client).await {
+            Ok(open) => {
+                let mut inner = state.responses.lock();
+                let listening = Some(inner.turn == turn).filter(|same| *same).and(inner.listening.as_mut())?;
+                listening.answers = Some(open.answers.clone());
+                inner.ended = None;
+                return Some(open);
+            }
+            Err(End::Refused(why)) => {
+                halt(state, turn, why).await;
+                return None;
+            }
+            Err(End::Failed(why)) => why,
+        };
+        {
+            let mut inner = state.responses.lock();
+            if inner.turn != turn {
+                return None;
+            }
+            inner.ended = Some(why);
+        }
+        tokio::time::sleep(AGAIN).await;
+    }
+}
+
+/// Hear the listen of `turn`, `open` where it is already, until the
+/// tool stops listening: rules 2, 8 and 9.
+async fn hearing(state: Shared, turn: u64, mut open: Option<Open>) {
+    loop {
+        let mut listen = match open.take() {
+            Some(open) => open,
+            None => match opened(&state, turn).await {
+                Some(open) => open,
+                None => return,
+            },
+        };
         let end = loop {
-            match open.heard.recv().await {
+            match listen.heard.recv().await {
                 Some(Heard::Request(asked)) => hear(&state, turn, asked).await,
                 Some(Heard::Withdrawn(id)) => {
                     let mut inner = state.responses.lock();
@@ -325,25 +362,7 @@ async fn hearing(state: Shared, turn: u64, mut open: Open) {
                 listening.answers = None;
             }
         }
-        open = loop {
-            tokio::time::sleep(AGAIN).await;
-            if state.responses.lock().turn != turn {
-                return;
-            }
-            match state.listen.open(&state.client).await {
-                Ok(open) => break open,
-                Err(End::Refused(why)) => return halt(&state, turn, why).await,
-                Err(End::Failed(why)) => state.responses.lock().ended = Some(why),
-            }
-        };
-        let mut inner = state.responses.lock();
-        if inner.turn != turn {
-            return;
-        }
-        inner.ended = None;
-        if let Some(listening) = inner.listening.as_mut() {
-            listening.answers = Some(open.answers.clone());
-        }
+        tokio::time::sleep(AGAIN).await;
     }
 }
 
@@ -356,34 +375,27 @@ impl Drop for Starting<'_> {
     }
 }
 
-/// Open the listen, with `senders`: rules 1 and 7. `keep` is whether
-/// that the tool listens is kept, which it is not where it is being
-/// resumed from what is kept already.
-async fn begin(state: &Shared, senders: Senders, keep: bool) -> Result<(), End> {
+/// `start_listen`: rules 1 and 7.
+pub async fn start(state: &Shared, senders: Senders) -> Result<(), String> {
     let _starting = {
         let mut inner = state.responses.lock();
         if inner.starting {
-            return Err(End::Failed("the tool is starting to listen already, and waits for the civilization to allow it".to_string()));
+            return Err("the tool is starting to listen already, and waits for the civilization to allow it".to_string());
         }
         if inner.listening.is_some() {
-            return Err(End::Failed("the tool is listening already: `stop_listen` first, and then `start_listen` with the senders wanted".to_string()));
+            return Err("the tool is listening already: `stop_listen` first, and then `start_listen` with the senders wanted".to_string());
         }
         inner.starting = true;
         Starting(&state.responses)
     };
     // Kept first: a tool that listens and is not kept as listening
     // would not listen again after it next started.
-    if keep {
-        state.store.keep(&state.client, Some(&senders)).await.map_err(End::Failed)?;
-    }
+    state.store.keep(&state.client, Some(&senders)).await?;
     let open = match state.listen.open(&state.client).await {
         Ok(open) => open,
         Err(end) => {
-            if keep {
-                let _ = state.store.keep(&state.client, None).await;
-                return Err(End::Failed(format!("the tool is not listening: {}", end.why())));
-            }
-            return Err(end);
+            let _ = state.store.keep(&state.client, None).await;
+            return Err(format!("the tool is not listening: {}", end.why()));
         }
     };
     let mut inner = state.responses.lock();
@@ -391,38 +403,28 @@ async fn begin(state: &Shared, senders: Senders, keep: bool) -> Result<(), End> 
     inner.ended = None;
     inner.waiting.clear();
     let answers = Some(open.answers.clone());
-    let hearing = tokio::spawn(hearing(state.clone(), inner.turn, open));
+    let hearing = tokio::spawn(hearing(state.clone(), inner.turn, Some(open)));
     inner.listening = Some(Listening { senders, answers, hearing });
     Ok(())
 }
 
-/// `start_listen`: rule 1.
-pub async fn start(state: &Shared, senders: Senders) -> Result<(), String> {
-    begin(state, senders, true).await.map_err(End::why)
-}
-
 /// Listen again, where the tool was listening when its container last
-/// stopped: rule 7. Nothing where it was not, or is listening already;
-/// and where it is refused, it is stopped: rule 9.
+/// stopped: rule 7. Nothing where it was not, or is listening already.
+/// The listen is opened after this returns, and as one that was lost
+/// is: until it opens, is refused, or the agent stops it.
 pub async fn resume(state: &Shared) -> Result<bool, String> {
     let Some(senders) = state.store.kept(&state.client).await? else {
         return Ok(false);
     };
-    let turn = {
-        let inner = state.responses.lock();
-        if inner.listening.is_some() {
-            return Ok(false);
-        }
-        inner.turn
-    };
-    match begin(state, senders, false).await {
-        Ok(()) => Ok(true),
-        Err(End::Refused(why)) => {
-            halt(state, turn, why).await;
-            Ok(false)
-        }
-        Err(End::Failed(why)) => Err(why),
+    let mut inner = state.responses.lock();
+    if inner.listening.is_some() || inner.starting {
+        return Ok(false);
     }
+    inner.turn += 1;
+    inner.ended = Some("the tool started again, and is opening its listen".to_string());
+    let hearing = tokio::spawn(hearing(state.clone(), inner.turn, None));
+    inner.listening = Some(Listening { senders, answers: None, hearing });
+    Ok(true)
 }
 
 /// `stop_listen`: rules 1 and 2.
@@ -755,7 +757,7 @@ mod tests {
             } else {
                 state.store.held().listening = Some(Senders::Any);
                 refuse(&fake, End::Refused(WHY.to_string()));
-                assert_eq!(resume(&state).await, Ok(false));
+                assert_eq!(resume(&state).await, Ok(true));
             }
             let opened = if lost { 2 } else { 0 };
             tokio::time::sleep(AGAIN * 10).await;
@@ -767,6 +769,36 @@ mod tests {
             // The agent may ask for it again.
             start(&state, Senders::Any).await.expect("listening");
             assert_eq!((list(&state).listening, list(&state).ended), (Some(Senders::Any), None));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listening_is_resumed_however_long_it_fails_and_can_be_stopped_meanwhile() {
+        for stopped in [false, true] {
+            let (state, fake) = faked();
+            state.store.held().listening = Some(Senders::Any);
+            fake.ask("r1", "Waiting since before", account("ronald.alice"));
+            let fail = || *fake.refusal.lock().expect("refusal") = Some(End::Failed("no answer".to_string()));
+            fail();
+            assert_eq!(resume(&state).await, Ok(true));
+            // An hour of failing.
+            for _ in 0..720 {
+                tokio::time::sleep(AGAIN).await;
+                fail();
+            }
+            assert_eq!((list(&state).listening, list(&state).ended.as_deref(), *fake.opened.lock().expect("opened")), (Some(Senders::Any), Some("no answer"), 0));
+            if stopped {
+                stop(&state).await.expect("stopped");
+            }
+            *fake.refusal.lock().expect("refusal") = None;
+            tokio::time::sleep(AGAIN * 3).await;
+            let opened = *fake.opened.lock().expect("opened");
+            if stopped {
+                assert_eq!((opened, list(&state).listening, state.store.held().listening.clone()), (0, None, None));
+            } else {
+                heard(&state, 1).await;
+                assert_eq!((opened, list(&state).ended), (1, None));
+            }
         }
     }
 
