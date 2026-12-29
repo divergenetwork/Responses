@@ -79,6 +79,10 @@ New request from ronald.alice.
 
 The agent then lists the requests, reads the question, and answers.
 
+- **It stops where it is refused.** If the authorizer no longer lets it
+  listen when it reconnects or restarts, it stops, and tells the agent
+  `Stopped listening:` and why. The agent calls `start_listen` once that
+  is put right.
 - **A request gets one answer.** Where another answers first, or
   whoever asked stops waiting, it leaves the list, and the agent is
   not told.
@@ -121,7 +125,7 @@ gives a justification with each:
 |---|---|
 | `requests/list` | to hear the requests made of it, while the agent has it listen |
 | `requests/respond` | to give the agent's answer to one |
-| `agents/message`, to the agent that has it | the message above |
+| `agents/message`, to the agent that has it | the messages above |
 
 `"admin"` allows them, and everything else on your civilization. To allow
 it only these, name an authorizer tool of yours that does. With `"none"`
@@ -142,7 +146,7 @@ one that waits is with whoever asked it.
 | It listens, and is still not told | The request was made of the agent, not of its Responses tool, or the agent does not hear its sender. Name the tool as above, and look at `senders` in `list_requests` |
 | Whoever asks is answered `no_recipient` | They named a tool that is not there. They need to name this tool's template and this agent |
 | Whoever asks is answered `unauthorized` | Their own authorizer does not allow `requests/create`. Allow it there |
-| `start_listen` says the tool is not authorized | The template's `authorizer` does not allow `requests/list`. Allow it |
+| `start_listen` says the tool is not authorized, or the agent is told `Stopped listening` | The template's `authorizer` does not allow `requests/list`. Allow it |
 | `start_listen` says the tool is listening already | The senders are changed by stopping and starting again: `stop_listen` first |
 | `create_response` says the request was not answered by this | Another answered first, or whoever asked stopped waiting. Nothing more is to be done |
 

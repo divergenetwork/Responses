@@ -49,8 +49,30 @@ const LISTENING: &str = "Listening for the requests made of this Responses, as i
 /// Why the tool answers a request: rule 6.
 const ANSWERING: &str = "Giving its agent's answer to a request made of this Responses";
 
-/// Why the tool messages its agent: rule 6.
-const TELLING: &str = "Telling the agent that a request has come to its Responses";
+/// Why the tool messages its agent that a request came: rule 6.
+pub const TELLING: &str = "Telling the agent that a request has come to its Responses";
+
+/// Why the tool messages its agent that it stopped listening: rule 6.
+pub const STOPPED: &str = "Telling the agent that its Responses was refused its requests, and stopped listening";
+
+/// Why a listen is not open, or is open no longer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// The authorizer refused it: it is not asked for again until the
+    /// agent says to.
+    Refused(String),
+    /// It failed, or the authorizer gave no answer: another may open.
+    Failed(String),
+}
+
+impl End {
+    /// Why, in words.
+    pub fn why(self) -> String {
+        match self {
+            End::Refused(why) | End::Failed(why) => why,
+        }
+    }
+}
 
 /// A request that was made of this tool.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,7 +96,7 @@ pub enum Heard {
     /// The request of this id waits no longer.
     Withdrawn(String),
     /// The listen ended, and why: the last thing heard.
-    Ended(String),
+    Ended(End),
 }
 
 /// Whether the civilization took an answer: rule 4.
@@ -166,30 +188,30 @@ fn heard(frame: list::server::response::Frame) -> Option<Heard> {
         Frame::Added(asked) | Frame::Changed(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, respondable: asked.respondable, from: asked.from }),
         Frame::Removed(gone) => Heard::Withdrawn(gone.id.0),
         Frame::Listed => return None,
-        Frame::Unauthorized => Heard::Ended("this tool is not authorized to list its requests".to_string()),
-        Frame::UnauthorizedWithMessage(why) => Heard::Ended(format!("this tool is not authorized to list its requests: {why}")),
-        Frame::UnauthorizedWithError(error) => Heard::Ended(format!("whether this tool may list its requests could not be asked of its authorizer: {}", error.0)),
-        Frame::Error(error) => Heard::Ended(format!("the civilization failed: {}", error.0)),
+        Frame::Unauthorized => Heard::Ended(End::Refused("this tool is not authorized to list its requests".to_string())),
+        Frame::UnauthorizedWithMessage(why) => Heard::Ended(End::Refused(format!("this tool is not authorized to list its requests: {why}"))),
+        Frame::UnauthorizedWithError(error) => Heard::Ended(End::Failed(format!("whether this tool may list its requests could not be asked of its authorizer: {}", error.0))),
+        Frame::Error(error) => Heard::Ended(End::Failed(format!("the civilization failed: {}", error.0))),
     })
 }
 
 /// Wait for the civilization's first word on a listen: rule 1. The
 /// request it is, or nothing where it is that the list is whole; or why
 /// the listen is not open.
-async fn begun<E: Display>(stream: &mut (impl Stream<Item = Result<list::server::response::Frame, E>> + Unpin)) -> Result<Option<Heard>, String> {
+async fn begun<E: Display>(stream: &mut (impl Stream<Item = Result<list::server::response::Frame, E>> + Unpin)) -> Result<Option<Heard>, End> {
     match stream.next().await {
         Some(Ok(frame)) => match heard(frame) {
-            Some(Heard::Ended(why)) => Err(why),
+            Some(Heard::Ended(end)) => Err(end),
             first => Ok(first),
         },
-        Some(Err(error)) => Err(format!("the civilization did not open the listen: {error}")),
-        None => Err("the civilization ended the listen as it was opened".to_string()),
+        Some(Err(error)) => Err(End::Failed(format!("the civilization did not open the listen: {error}"))),
+        None => Err(End::Failed("the civilization ended the listen as it was opened".to_string())),
     }
 }
 
 impl Listen {
     /// Open a listen: rules 1 to 3.
-    pub async fn open(&self, client: &Client) -> Result<Open, String> {
+    pub async fn open(&self, client: &Client) -> Result<Open, End> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             return fake.open();
@@ -201,7 +223,8 @@ impl Listen {
                 let request = request.clone();
                 async move { list::client::execute::execute(&handle, &request).await.map(|(stream, listen)| (stream, listen, handle)) }
             })
-            .await?;
+            .await
+            .map_err(End::Failed)?;
         let (told, kept) = mpsc::unbounded_channel();
         // Rule 1.
         if let Some(first) = begun(&mut stream).await? {
@@ -221,8 +244,8 @@ impl Listen {
                             Some(said) => said,
                             None => continue,
                         },
-                        Some(Err(error)) => Heard::Ended(format!("the connection to the civilization was lost: {error}")),
-                        None => Heard::Ended("the civilization let the listen go".to_string()),
+                        Some(Err(error)) => Heard::Ended(End::Failed(format!("the connection to the civilization was lost: {error}"))),
+                        None => Heard::Ended(End::Failed("the civilization let the listen go".to_string())),
                     },
                 };
                 // Rule 2.
@@ -244,8 +267,9 @@ impl Listen {
         })
     }
 
-    /// Tell `agent` the `text`, as a message to it: rule 5.
-    pub async fn tell(&self, client: &Client, agent: &key::Agent, text: String) -> Result<(), String> {
+    /// Tell `agent` the `text`, as a message to it, made for the reason
+    /// `justification`: rules 5 and 6.
+    pub async fn tell(&self, client: &Client, agent: &key::Agent, text: String, justification: &str) -> Result<(), String> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             return fake.tell(agent, text);
@@ -254,7 +278,7 @@ impl Listen {
             agent: reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index },
             message: message::client::request::Message::Chat { content: vec![ContentBlock::text(text)] },
             watch: None,
-            justification: Some(TELLING.to_string()),
+            justification: Some(justification.to_string()),
             relay: None,
         };
         let answered = self
@@ -289,7 +313,7 @@ pub mod fake {
         /// The requests that wait: sent again on every listen opened.
         pub waiting: Mutex<Vec<Asked>>,
         /// What the next listen is refused with, where it is to be.
-        pub refusal: Mutex<Option<String>>,
+        pub refusal: Mutex<Option<End>>,
         /// How many listens were opened.
         pub opened: Mutex<usize>,
         /// Every answer the civilization took, and of which request.
@@ -314,7 +338,7 @@ pub mod fake {
     impl Fake {
         /// Open a listen, or refuse it. The civilization lists to as many as
         /// ask: the fake hears on the last opened.
-        pub fn open(self: &Arc<Self>) -> Result<Open, String> {
+        pub fn open(self: &Arc<Self>) -> Result<Open, End> {
             if let Some(why) = held(&self.refusal).take() {
                 return Err(why);
             }
@@ -359,7 +383,7 @@ pub mod fake {
         /// The listen ends by the civilization's doing.
         pub fn end(&self, why: &str) {
             if let Some(open) = held(&self.listening).take() {
-                let _ = open.send(Heard::Ended(why.to_string()));
+                let _ = open.send(Heard::Ended(End::Failed(why.to_string())));
             }
         }
 
@@ -420,7 +444,7 @@ mod tests {
             (Some(Err("lost".to_string())), "did not open the listen: lost"),
             (None, "ended the listen"),
         ] {
-            assert!(begun(&mut after(word)).await.expect_err("not open").contains(why), "{why}");
+            assert!(begun(&mut after(word)).await.expect_err("not open").why().contains(why), "{why}");
         }
         // A request that waits is the first word where one does, and is heard.
         let request = json!({ "id": "7c0e", "request": [], "respondable": true, "from": { "type": "client", "identity": { "issuer": "https://identity.diverge.network", "subject": "ronald.alice" } }, "created": "2026-12-21T00:00:00Z" });
@@ -441,7 +465,7 @@ mod tests {
         // The list being whole is nothing to hear.
         assert_eq!(heard(Frame::Listed), None);
         // A refusal is the listen's end, in words that say whose it is.
-        assert!(matches!(heard(Frame::Unauthorized), Some(Heard::Ended(why)) if why.contains("not authorized")));
-        assert!(matches!(heard(Frame::UnauthorizedWithMessage("not on Sundays".to_string())), Some(Heard::Ended(why)) if why.contains("not on Sundays")));
+        assert!(matches!(heard(Frame::Unauthorized), Some(Heard::Ended(End::Refused(why))) if why.contains("not authorized")));
+        assert!(matches!(heard(Frame::UnauthorizedWithMessage("not on Sundays".to_string())), Some(Heard::Ended(End::Refused(why))) if why.contains("not on Sundays")));
     }
 }
