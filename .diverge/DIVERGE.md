@@ -33,20 +33,25 @@ names the tool, as [Asking the agent](#asking-the-agent) shows.
 
 ## Setting it up
 
-```bash
-diverge run tools templates create '{
+Make a tool template, and attach it to each agent that is to be asked,
+or list it in the `tools` of an agent template:
+
+```json
+{
   "image": {"digest": "sha256:<this image's digest>",
             "references": [{"registry": "registry.diverge.network", "name": "diverge/responses"}]},
   "extra_memory": 0,
   "extra_disk": 0,
-  "arguments": {}
-}'
-# {"created":"<tool template id>"}
-diverge run agents edit '{"agent":{"name":"<agent>"},"patch":[{"op":"add","path":"/tools/<tool template id>","value":{}}]}'
+  "arguments": {},
+  "authorizer": "admin"
+}
 ```
 
-It takes no arguments, so every agent given this image has the same
-tool template, and a Responses of its own.
+- **`arguments`** is empty: it takes none.
+- **`authorizer`** must let it list its requests, answer them, and
+  message its agent, or nothing is heard: see
+  [What it is allowed to do](#what-it-is-allowed-to-do).
+- **Each agent has a Responses of its own.** One template serves them all.
 
 Nothing is heard until the agent calls `start_listen`. Tell it to.
 
@@ -93,29 +98,40 @@ The agent then lists the requests, reads the question, and answers.
 
 Name the agent's Responses tool, by its tool template and the agent:
 
-```bash
-diverge run requests create '{
+```json
+{
   "request": [{"type": "text", "text": "Deploy to production?"}],
+  "respondable": true,
   "to": {"only": {"tools": [{"template": "<tool template id>", "owner": {"agent": {"name": "<agent>"}}}]}}
-}'
+}
 ```
 
-The command waits for the answer, and prints it.
-
-An agent asks the same way with Requests: its `targets` reach tools,
-as `{"tools": "any"}` does, and it names the tool in `to`.
+That is a `requests/create`, which waits for the answer. An agent asks
+with Requests, and names the tool in `to` the same way.
 
 `"to": "all"` reaches it too, with everyone else who listens.
 
 ## What it is allowed to do
 
-To message the agent that has it: the message above. Nothing else.
+What its template's `authorizer` allows. It makes three requests, and
+gives a justification with each:
+
+| request | what for |
+|---|---|
+| `requests/list` | to hear the requests made of it, while the agent has it listen |
+| `requests/respond` | to give the agent's answer to one |
+| `agents/message`, to the agent that has it | the message above |
+
+`"admin"` allows them, and everything else on your civilization. To allow
+it only these, name an authorizer tool of yours that does. With `"none"`
+it cannot listen.
 
 ## What it keeps
 
-That it listens, and for which senders, for as long as the agent has
-the tool: it listens again after it or the civilization restarts. No
-request is kept: one that waits is with whoever asked it.
+That it listens, and for which senders: it listens again after it or the
+civilization restarts. This is deleted with the tool or with the agent.
+Detached from its agent, the tool stops and keeps it. No request is kept:
+one that waits is with whoever asked it.
 
 ## If it does not work
 
@@ -123,7 +139,9 @@ request is kept: one that waits is with whoever asked it.
 |---|---|
 | The agent is never told of a request | It is not listening. Have it call `start_listen` |
 | It listens, and is still not told | The request was made of the agent, not of its Responses tool, or the agent does not hear its sender. Name the tool as above, and look at `senders` in `list_requests` |
-| Whoever asks is answered `no_recipient` | They may not ask that tool, or named another. They need to be allowed to make requests of tools, and to name this tool's template and this agent |
+| Whoever asks is answered `no_recipient` | They named a tool that is not there. They need to name this tool's template and this agent |
+| Whoever asks is answered `unauthorized` | Their own authorizer does not allow `requests/create`. Allow it there |
+| `start_listen` says the tool is not authorized | The template's `authorizer` does not allow `requests/list`. Allow it |
 | `start_listen` says the tool is listening already | The senders are changed by stopping and starting again: `stop_listen` first |
 | `create_response` says the request was not answered by this | Another answered first, or whoever asked stopped waiting. Nothing more is to be done |
 

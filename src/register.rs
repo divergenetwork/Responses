@@ -1,5 +1,6 @@
-//! `POST /register`: the registration, once, and what the tool asks of
-//! the civilization.
+//! `POST /register`: the registration, once. What the tool may ask of
+//! the civilization is not said in it: the `authorizer` of its template
+//! decides each request.
 
 use std::time::Duration;
 
@@ -7,10 +8,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use diverge_sdk::container_proxy::inside::register::request::Request;
-use diverge_sdk::container_proxy::inside::register::response::Response;
 use diverge_sdk::civilization::key;
 use diverge_sdk::shared::containers::request::Which;
-use diverge_sdk::shared::permission::{Grant, agents};
 use serde_json::{Value, json};
 
 use crate::arguments::Arguments;
@@ -20,18 +19,6 @@ use crate::state::Shared;
 /// How many times listening is resumed, where what is kept could not
 /// be read, and how long is waited between.
 const RESUMED: (u32, Duration) = (20, Duration::from_millis(500));
-
-/// What the tool asks of the civilization:
-///
-/// - **To send a message to the agent that has it**, which is how its
-///   agent is told a request has come. See
-///   [`responses`](crate::responses).
-///
-/// It asks for nothing else. Listening for the requests made of it,
-/// and answering them, needs no leave.
-fn permissions() -> Vec<Grant> {
-    vec![Grant::Agents(agents::Permission::Over { actions: vec![agents::Over::Message], within: agents::Within::Attached })]
-}
 
 /// The agent a registration says this tool is of: the one that is told
 /// of a request. Its image's scope is `instance`, so the civilization
@@ -66,9 +53,8 @@ async fn resumed(state: Shared) {
 /// 2. A registration that names no agent as its owner is `400`: see
 ///    [`own`].
 /// 3. A second registration is `409`, whatever it carries.
-/// 4. Otherwise `200`, with [`permissions`]. This tool declares no
-///    tools of its own. Listening is then resumed, where it was kept.
-pub async fn register(State(state): State<Shared>, Json(request): Json<Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
+/// 4. Otherwise `204`. Listening is then resumed, where it was kept.
+pub async fn register(State(state): State<Shared>, Json(request): Json<Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     // Rule 1.
     serde_json::from_value::<Arguments>(request.arguments.clone()).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({ "kind": "arguments", "error": error.to_string() }))))?;
     // Rule 2.
@@ -79,17 +65,12 @@ pub async fn register(State(state): State<Shared>, Json(request): Json<Request>)
     }
     // Rule 4.
     tokio::spawn(resumed(state));
-    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions: permissions() })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tool_asks_to_tell_its_agent_and_nothing_else() {
-        assert_eq!(serde_json::to_value(permissions()).expect("the grants are JSON"), json!([{ "agents": { "actions": ["message"], "within": "attached" } }]));
-    }
 
     fn registration(which: Value) -> Request {
         let mut request = json!({ "arguments": {}, "template": "77aa", "image": { "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "references": [] }, "kind": "tool" });

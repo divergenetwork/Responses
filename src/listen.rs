@@ -22,6 +22,8 @@
 //!    waiting.
 //! 5. **An agent is told something by a message**, as a chat message
 //!    from anyone is: one that is not running is started by it.
+//! 6. **Each request says why it is made**, for the authorizer that
+//!    decides it: [`LISTENING`], [`ANSWERING`] and [`TELLING`].
 
 use std::time::Duration;
 
@@ -43,6 +45,15 @@ use crate::civilization::Civilization;
 /// How long a listen just opened is waited on for the civilization's
 /// refusal: rule 1.
 pub const GRACE: Duration = Duration::from_millis(400);
+
+/// Why the tool lists its requests: rule 6.
+const LISTENING: &str = "Listening for the requests made of this Responses, as its agent asked";
+
+/// Why the tool answers a request: rule 6.
+const ANSWERING: &str = "Giving its agent's answer to a request made of this Responses";
+
+/// Why the tool messages its agent: rule 6.
+const TELLING: &str = "Telling the agent that a request has come to its Responses";
 
 /// A request that was made of this tool.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,11 +113,13 @@ impl Answers {
             return Err("the listen is not open".to_string());
         };
         use respond::server::response::Frame;
-        let request = respond::client::request::Frame { id: RequestId(id.to_string()), response: vec![ContentBlock::text(text)], relay: None };
+        let request = respond::client::request::Frame { id: RequestId(id.to_string()), response: vec![ContentBlock::text(text)], justification: Some(ANSWERING.to_string()), relay: None };
         match respond::client::execute::execute(handle, &request).await {
             Ok(Frame::Responded) => Ok(Taken::Delivered),
             Ok(Frame::NotFound | Frame::NotRespondable) => Ok(Taken::NotDelivered),
-            Ok(Frame::Forbidden) => Err("the civilization does not let this tool answer that request".to_string()),
+            Ok(Frame::Unauthorized) => Err("this tool is not authorized to answer that request".to_string()),
+            Ok(Frame::UnauthorizedWithMessage(why)) => Err(format!("this tool is not authorized to answer that request: {why}")),
+            Ok(Frame::UnauthorizedWithError(error)) => Err(format!("whether this tool may answer that request could not be asked of its authorizer: {}", error.0)),
             Ok(Frame::Error(error)) => Err(format!("the civilization failed to take the response: {}", error.0)),
             Err(error) => Err(format!("the civilization did not say whether it took the response: {error}")),
         }
@@ -156,7 +169,9 @@ fn heard(frame: list::server::response::Frame) -> Option<Heard> {
         Frame::Added(asked) | Frame::Changed(asked) => Heard::Request(Asked { id: asked.id.0, request: asked.request, respondable: asked.respondable, from: asked.from }),
         Frame::Removed(gone) => Heard::Withdrawn(gone.id.0),
         Frame::Listed => return None,
-        Frame::Forbidden => Heard::Ended("the civilization does not let this tool list its requests".to_string()),
+        Frame::Unauthorized => Heard::Ended("this tool is not authorized to list its requests".to_string()),
+        Frame::UnauthorizedWithMessage(why) => Heard::Ended(format!("this tool is not authorized to list its requests: {why}")),
+        Frame::UnauthorizedWithError(error) => Heard::Ended(format!("whether this tool may list its requests could not be asked of its authorizer: {}", error.0)),
         Frame::Error(error) => Heard::Ended(format!("the civilization failed: {}", error.0)),
     })
 }
@@ -168,7 +183,7 @@ impl Listen {
         if let Some(fake) = &self.fake {
             return fake.open();
         }
-        let request = list::client::request::Frame { count: None, relay: None };
+        let request = list::client::request::Frame { justification: Some(LISTENING.to_string()), count: None, relay: None };
         let (mut stream, listen, handle) = self
             .civilization
             .open(client, "the listen", |handle| {
@@ -237,6 +252,7 @@ impl Listen {
             agent: reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index },
             message: message::client::request::Message::Chat { content: vec![ContentBlock::text(text)] },
             watch: None,
+            justification: Some(TELLING.to_string()),
             relay: None,
         };
         let answered = self
@@ -394,6 +410,7 @@ mod tests {
         // The list being whole is nothing to hear.
         assert_eq!(heard(Frame::Listed), None);
         // A refusal is the listen's end, in words that say whose it is.
-        assert!(matches!(heard(Frame::Forbidden), Some(Heard::Ended(why)) if why.contains("does not let")));
+        assert!(matches!(heard(Frame::Unauthorized), Some(Heard::Ended(why)) if why.contains("not authorized")));
+        assert!(matches!(heard(Frame::UnauthorizedWithMessage("not on Sundays".to_string())), Some(Heard::Ended(why)) if why.contains("not on Sundays")));
     }
 }

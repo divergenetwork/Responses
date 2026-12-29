@@ -624,9 +624,9 @@ mod tests {
     #[tokio::test]
     async fn a_listen_the_civilization_refuses_is_the_tools_error_and_nothing_is_kept() {
         let (state, fake) = faked();
-        *fake.refusal.lock().expect("refusal") = Some("the civilization does not let this tool list its requests".to_string());
+        *fake.refusal.lock().expect("refusal") = Some("this tool is not authorized to list its requests".to_string());
         let refused = start(&state, Senders::Any).await.expect_err("refused");
-        assert!(refused.contains("not listening") && refused.contains("does not let"), "{refused}");
+        assert!(refused.contains("not listening") && refused.contains("not authorized"), "{refused}");
         assert_eq!(state.store.held().listening, None);
         assert_eq!(list(&state).listening, None);
         // And it may be started after.
