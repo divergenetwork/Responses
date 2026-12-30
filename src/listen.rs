@@ -126,7 +126,7 @@ impl Answers {
     pub async fn respond(&self, id: &str, text: String) -> Result<Taken, String> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            return Ok(fake.respond(id, text));
+            return Ok(fake.respond(id, text).await);
         }
         let Some(handle) = &self.handle else {
             return Err("the listen is not open".to_string());
@@ -152,7 +152,7 @@ impl Answers {
     pub async fn close(&self) {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            return fake.close();
+            return fake.close().await;
         }
         if let Some(listen) = &self.listen {
             let _ = listen.cancel().await;
@@ -214,7 +214,7 @@ impl Listen {
     pub async fn open(&self, client: &Client) -> Result<Open, End> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            return fake.open();
+            return fake.open().await;
         }
         let request = list::client::request::Frame { justification: Some(LISTENING.to_string()), count: None, relay: None };
         let (mut stream, listen, handle) = self
@@ -272,7 +272,7 @@ impl Listen {
     pub async fn tell(&self, client: &Client, agent: &key::Agent, text: String, justification: &str) -> Result<(), String> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            return fake.tell(agent, text);
+            return fake.tell(agent, text).await;
         }
         let request = message::client::request::Frame {
             agent: reference::Agent::TemplateIndex { template: agent.template.clone(), index: agent.index },
@@ -298,7 +298,9 @@ impl Listen {
 /// The civilization's part, played by a test.
 #[cfg(test)]
 pub mod fake {
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::Arc;
+
+    use tokio::sync::Mutex;
 
     use super::*;
 
@@ -324,10 +326,6 @@ pub mod fake {
         pub mute: Mutex<bool>,
     }
 
-    fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     impl Listen {
         /// What listens on `fake`, and on no civilization.
         pub fn of(fake: Arc<Fake>) -> Listen {
@@ -338,62 +336,62 @@ pub mod fake {
     impl Fake {
         /// Open a listen, or refuse it. The civilization lists to as many as
         /// ask: the fake hears on the last opened.
-        pub fn open(self: &Arc<Self>) -> Result<Open, End> {
-            if let Some(why) = held(&self.refusal).take() {
+        pub async fn open(self: &Arc<Self>) -> Result<Open, End> {
+            if let Some(why) = self.refusal.lock().await.take() {
                 return Err(why);
             }
-            let mut listening = held(&self.listening);
+            let mut listening = self.listening.lock().await;
             let (told, heard) = mpsc::unbounded_channel();
-            for asked in held(&self.waiting).iter() {
+            for asked in self.waiting.lock().await.iter() {
                 let _ = told.send(Heard::Request(asked.clone()));
             }
             *listening = Some(told);
-            *held(&self.opened) += 1;
+            *self.opened.lock().await += 1;
             Ok(Open { heard, answers: Answers { handle: None, listen: None, fake: Some(self.clone()) } })
         }
 
         /// The listen is closed, by the tool's doing.
-        pub fn close(&self) {
-            held(&self.listening).take();
+        pub async fn close(&self) {
+            self.listening.lock().await.take();
         }
 
         /// Whether a listen is open now.
-        pub fn open_now(&self) -> bool {
-            held(&self.listening).as_ref().is_some_and(|open| !open.is_closed())
+        pub async fn open_now(&self) -> bool {
+            self.listening.lock().await.as_ref().is_some_and(|open| !open.is_closed())
         }
 
         /// A request is made of the tool: it waits, and is heard where
         /// a listen is open.
-        pub fn ask(&self, id: &str, text: &str, from: Creator) {
+        pub async fn ask(&self, id: &str, text: &str, from: Creator) {
             let asked = Asked { id: id.to_string(), request: vec![ContentBlock::text(text)], respondable: true, from };
-            held(&self.waiting).push(asked.clone());
-            if let Some(open) = held(&self.listening).as_ref() {
+            self.waiting.lock().await.push(asked.clone());
+            if let Some(open) = self.listening.lock().await.as_ref() {
                 let _ = open.send(Heard::Request(asked));
             }
         }
 
         /// The request `id` waits no longer, and that is heard.
-        pub fn withdraw(&self, id: &str) {
-            held(&self.waiting).retain(|asked| asked.id != id);
-            if let Some(open) = held(&self.listening).as_ref() {
+        pub async fn withdraw(&self, id: &str) {
+            self.waiting.lock().await.retain(|asked| asked.id != id);
+            if let Some(open) = self.listening.lock().await.as_ref() {
                 let _ = open.send(Heard::Withdrawn(id.to_string()));
             }
         }
 
         /// The listen ends by the civilization's doing.
-        pub fn end(&self, why: &str) {
-            if let Some(open) = held(&self.listening).take() {
+        pub async fn end(&self, why: &str) {
+            if let Some(open) = self.listening.lock().await.take() {
                 let _ = open.send(Heard::Ended(End::Failed(why.to_string())));
             }
         }
 
         /// Take an answer to a request that waits, and to no other.
-        pub fn respond(&self, id: &str, text: String) -> Taken {
-            let mut waiting = held(&self.waiting);
+        pub async fn respond(&self, id: &str, text: String) -> Taken {
+            let mut waiting = self.waiting.lock().await;
             match waiting.iter().position(|asked| asked.id == id) {
                 Some(at) => {
                     waiting.remove(at);
-                    held(&self.answered).push((id.to_string(), text));
+                    self.answered.lock().await.push((id.to_string(), text));
                     Taken::Delivered
                 }
                 None => Taken::NotDelivered,
@@ -401,17 +399,17 @@ pub mod fake {
         }
 
         /// Tell an agent, or fail to.
-        pub fn tell(&self, agent: &key::Agent, text: String) -> Result<(), String> {
-            if *held(&self.mute) {
+        pub async fn tell(&self, agent: &key::Agent, text: String) -> Result<(), String> {
+            if *self.mute.lock().await {
                 return Err("the civilization did not deliver the message".to_string());
             }
-            held(&self.told).push((agent.clone(), text));
+            self.told.lock().await.push((agent.clone(), text));
             Ok(())
         }
 
         /// Every message told, in order.
-        pub fn messages(&self) -> Vec<String> {
-            held(&self.told).iter().map(|(_, text)| text.clone()).collect()
+        pub async fn messages(&self) -> Vec<String> {
+            self.told.lock().await.iter().map(|(_, text)| text.clone()).collect()
         }
     }
 }

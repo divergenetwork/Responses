@@ -61,27 +61,27 @@ pub struct Store {
     instance: OnceCell<PgPool>,
     /// In a test, what stands in the database's place.
     #[cfg(test)]
-    memory: Option<std::sync::Mutex<Memory>>,
+    memory: Option<tokio::sync::Mutex<Memory>>,
 }
 
 impl Store {
     /// A store in memory, for a test.
     #[cfg(test)]
     pub fn memory(memory: Memory) -> Store {
-        Store { instance: OnceCell::new(), memory: Some(std::sync::Mutex::new(memory)) }
+        Store { instance: OnceCell::new(), memory: Some(tokio::sync::Mutex::new(memory)) }
     }
 
     /// What a test's store holds.
     #[cfg(test)]
-    pub fn held(&self) -> std::sync::MutexGuard<'_, Memory> {
-        self.memory.as_ref().expect("a store in memory").lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub async fn held(&self) -> tokio::sync::MutexGuard<'_, Memory> {
+        self.memory.as_ref().expect("a store in memory").lock().await
     }
 
     /// A test's store, where this is one, or the failure it is told to
     /// have.
     #[cfg(test)]
-    fn test(&self) -> Option<Result<std::sync::MutexGuard<'_, Memory>, String>> {
-        let memory = self.memory.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    async fn test(&self) -> Option<Result<tokio::sync::MutexGuard<'_, Memory>, String>> {
+        let memory = self.memory.as_ref()?.lock().await;
         Some(if memory.broken { Err("the database could not be used: it is not there".to_string()) } else { Ok(memory) })
     }
 
@@ -113,7 +113,7 @@ impl Store {
     /// The next index: rule 1.
     pub async fn next(&self, client: &Client) -> Result<u64, String> {
         #[cfg(test)]
-        if let Some(memory) = self.test() {
+        if let Some(memory) = self.test().await {
             let mut memory = memory?;
             memory.next += 1;
             return Ok(memory.next - 1);
@@ -126,7 +126,7 @@ impl Store {
     /// it does not: rule 2.
     pub async fn keep(&self, client: &Client, senders: Option<&Senders>) -> Result<(), String> {
         #[cfg(test)]
-        if let Some(memory) = self.test() {
+        if let Some(memory) = self.test().await {
             memory?.listening = senders.cloned();
             return Ok(());
         }
@@ -142,7 +142,7 @@ impl Store {
     /// Whether the tool is to listen, and with which senders: rule 2.
     pub async fn kept(&self, client: &Client) -> Result<Option<Senders>, String> {
         #[cfg(test)]
-        if let Some(memory) = self.test() {
+        if let Some(memory) = self.test().await {
             return Ok(memory?.listening.clone());
         }
         let row = sqlx::query("select senders from listening").fetch_optional(self.instance(client).await?).await.map_err(failed)?;
@@ -171,7 +171,7 @@ mod tests {
         store.keep(&client, None).await.expect("kept");
         assert_eq!(store.kept(&client).await, Ok(None));
         // One that cannot be reached says so of everything.
-        store.held().broken = true;
+        store.held().await.broken = true;
         assert!(store.next(&client).await.is_err() && store.kept(&client).await.is_err() && store.keep(&client, None).await.is_err());
     }
 }

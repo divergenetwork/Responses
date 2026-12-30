@@ -1,9 +1,10 @@
 //! What every door of the program shares.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use diverge_sdk::container_proxy::inside::Client;
 use diverge_sdk::civilization::key;
+use tokio::sync::OnceCell;
 
 use crate::listen::Listen;
 use crate::responses::Responses;
@@ -24,7 +25,7 @@ pub struct State {
     pub responses: Responses,
     /// The agent this tool is of, from its registration: the one that
     /// is told when a request comes.
-    pub own: OnceLock<key::Agent>,
+    pub own: OnceCell<key::Agent>,
 }
 
 /// The state, shared.

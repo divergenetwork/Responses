@@ -144,7 +144,7 @@ async fn answer(state: &Shared, name: &str, arguments: JsonObject) -> Result<Ans
         }
         "list_requests" => {
             let Nothing {} = parameters(arguments)?;
-            let listed = responses::list(state);
+            let listed = responses::list(state).await;
             let mut stated = json!({ "listening": listed.listening.is_some() });
             if let Some(senders) = &listed.listening {
                 stated["senders"] = json!(senders);
@@ -157,7 +157,7 @@ async fn answer(state: &Shared, name: &str, arguments: JsonObject) -> Result<Ans
         }
         "read_request" => {
             let Read { index } = parameters(arguments)?;
-            Answer::Request(responses::read(state, index)?)
+            Answer::Request(responses::read(state, index).await?)
         }
         "create_response" => {
             let Respond { index, response } = parameters(arguments)?;
@@ -262,11 +262,11 @@ mod tests {
         // Not listening: nothing is listed, and there is nothing to stop.
         assert_eq!(called("list_requests", json!({})).await, Ok(Answer::Value(json!({ "listening": false, "requests": [] }))));
         assert!(called("stop_listen", json!({})).await.is_err());
-        fake.ask("r1", "Deploy to production?", serde_json::from_value(alice()).expect("an account"));
+        fake.ask("r1", "Deploy to production?", serde_json::from_value(alice()).expect("an account")).await;
         assert_eq!(called("start_listen", json!({ "exclude_senders": [] })).await, Ok(Answer::Value(json!({ "listening": true, "senders": { "exclude": [] } }))));
         assert!(called("start_listen", json!({})).await.is_err());
         for _ in 0..200 {
-            if !responses::list(&state).requests.is_empty() {
+            if !responses::list(&state).await.requests.is_empty() {
                 break;
             }
             tokio::task::yield_now().await;
@@ -286,7 +286,7 @@ mod tests {
         // An answer is text, and is put once.
         assert!(called("create_response", json!({ "index": 0, "response": "  " })).await.expect_err("empty").contains("empty"));
         assert_eq!(called("create_response", json!({ "index": 0, "response": "Yes, go ahead." })).await, Ok(Answer::Value(json!({ "index": 0, "delivered": true }))));
-        assert_eq!(*fake.answered.lock().expect("answered"), [("r1".to_string(), "Yes, go ahead.".to_string())]);
+        assert_eq!(*fake.answered.lock().await, [("r1".to_string(), "Yes, go ahead.".to_string())]);
         assert!(called("create_response", json!({ "index": 0, "response": "again" })).await.is_err());
         assert_eq!(called("stop_listen", json!({})).await, Ok(Answer::Value(json!({ "listening": false }))));
         // A parameter no tool takes is refused.
