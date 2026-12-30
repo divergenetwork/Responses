@@ -250,16 +250,31 @@ async fn hear(state: &Shared, turn: u64, asked: Asked) {
         announce
     };
     if announce {
+        // Apart, so that `stop_listen`, which ends this, does not end it.
+        let _ = tokio::spawn(announced(state.clone(), turn, asked.id, notice(&asked.from))).await;
+    }
+}
+
+/// Tell the agent of the request `id`, heard on the listen of `turn`:
+/// rule 4. One it could not be told of is announced the next time it is
+/// heard, or now, where a later listen heard it meanwhile.
+async fn announced(state: Shared, mut turn: u64, id: String, notice: String) {
+    loop {
         let told = match state.own.get() {
-            Some(own) => state.listen.tell(&state.client, own, notice(&asked.from), TELLING).await,
+            Some(own) => state.listen.tell(&state.client, own, notice.clone(), TELLING).await,
             None => Err("the tool is not registered yet".to_string()),
         };
-        // One that could not be announced is to be, the next time it is heard.
-        if told.is_err()
-            && let Some(known) = state.responses.inner.lock().await.known.get_mut(&asked.id)
-        {
-            known.announced = false;
+        if told.is_ok() {
+            return;
         }
+        let mut inner = state.responses.inner.lock().await;
+        if inner.turn == turn || !inner.waiting.values().any(|waiting| waiting.id == id) {
+            if let Some(known) = inner.known.get_mut(&id) {
+                known.announced = false;
+            }
+            return;
+        }
+        turn = inner.turn;
     }
 }
 
@@ -803,5 +818,34 @@ mod tests {
         start(&state, Senders::Any).await.expect("listening");
         heard(&state, 1).await;
         told(&fake, 1).await;
+    }
+
+    #[tokio::test]
+    async fn an_announcement_that_fails_as_the_tool_stops_is_made_when_it_listens_again() {
+        // Started again after it failed, and while it was still being made.
+        for meanwhile in [false, true] {
+            let (state, fake) = faked();
+            start(&state, Senders::Any).await.expect("listening");
+            // Held, the message to the agent neither arrives nor fails.
+            let mut mute = fake.mute.lock().await;
+            fake.ask("r1", "One?", account("ronald.alice")).await;
+            heard(&state, 1).await;
+            stop(&state).await.expect("stopped");
+            if meanwhile {
+                start(&state, Senders::Any).await.expect("listening");
+                heard(&state, 1).await;
+            }
+            *mute = true;
+            drop(mute);
+            // Next in line, after the message that fails.
+            *fake.mute.lock().await = false;
+            if !meanwhile {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                start(&state, Senders::Any).await.expect("listening");
+            }
+            told(&fake, 1).await;
+        }
     }
 }
